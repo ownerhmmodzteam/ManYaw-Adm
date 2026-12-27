@@ -504,7 +504,8 @@ private fun AdminApp() {
                                             status = if (count >= 0) {
                                                 profiles = FirebaseAdmin.listPublicProfiles()
                                                 ownerAudit = FirebaseAdmin.listOwnerBadgeAudit()
-                                                "Migrasi selesai: $count profil dipulihkan berdasarkan Auth UID."
+                                                "Migrasi selesai: $count profil dipulihkan; histori pesan lama disatukan berdasarkan Auth UID." +
+                                                    if (FirebaseAdmin.lastError.isNotBlank()) " Perhatian: ${FirebaseAdmin.lastError}" else ""
                                             } else {
                                                 FirebaseAdmin.lastError.ifBlank { "Migrasi profil lama gagal." }
                                             }
@@ -515,7 +516,7 @@ private fun AdminApp() {
                                     Text("Pulihkan Profil Lama ke Auth UID")
                                 }
                                 Text(
-                                    "Gunakan setelah update client untuk memindahkan profil lama yang masih memakai Device ID. Owner Badge, badge gratis, avatar, bio, dan background dipertahankan.",
+                                    "Gunakan setelah update client untuk memindahkan profil lama yang masih memakai Device ID. Owner Badge, badge gratis, avatar, bio, background, dan identitas pesan lama dipertahankan.",
                                     color = TextFaint,
                                     fontSize = 11.sp,
                                 )
