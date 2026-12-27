@@ -68,9 +68,7 @@ service cloud.firestore {
         && request.resource.data.username.size() <= 24
         && request.resource.data.username != 'ManYaw-User';
 
-      // Pemilik boleh mengganti deviceId (migrasi/reinstall) dan
-      // menulis library (history + favorit baca/tonton per akun,
-      // dipulihkan saat login email sama di install baru).
+      // Pemilik boleh mengganti deviceId saja (migrasi/reinstall).
       // Username hanya boleh diisi bila sebelumnya kosong/placeholder;
       // email dan uid tidak bisa berubah.
       allow update: if
@@ -81,8 +79,6 @@ service cloud.firestore {
         && request.resource.data.deviceId.size() > 0
         && request.resource.data.get('email', null)
           == resource.data.get('email', null)
-        && (!('library' in request.resource.data)
-          || request.resource.data.library is map)
         && (
           request.resource.data.get('username', null)
             == resource.data.get('username', null)
@@ -100,7 +96,16 @@ service cloud.firestore {
     }
 
     match /devices/{deviceId} {
-      allow read: if true;
+      // Authenticated clients may inspect a missing/unbound device during
+      // first-time account binding. Bound device records remain private
+      // to their owning UID.
+      allow read: if signedIn()
+        && (
+          !exists(/databases/$(database)/documents/devices/$(deviceId))
+          || resource.data.get('accountUid', null) == null
+          || resource.data.get('accountUid', null) == request.auth.uid
+          || resource.data.get('active', true) == false
+        );
 
       allow create: if
         request.resource.data.deviceId == deviceId
@@ -266,27 +271,8 @@ service cloud.firestore {
         && request.auth.uid == uid
         && profileMatchesAccount(uid)
         && request.resource.data.keys().hasOnly([
-          'username', 'bio', 'avatarBase64', 'activeBadge', 'updatedAt'
-        ])
-        && request.resource.data.username is string
-        && request.resource.data.username.size() >= 4
-        && request.resource.data.username.size() <= 24
-        && request.resource.data.username != 'ManYaw-User'
-        && request.resource.data.bio is string
-        && request.resource.data.bio.size() <= 160
-        && request.resource.data.avatarBase64 is string
-        && request.resource.data.avatarBase64.size() <= 180000
-        && request.resource.data.activeBadge in [
-          'manyaw_user', 'anime_lovers', 'manhwa_lovers', 'donghua_lovers'
-        ]
-        && request.resource.data.updatedAt is int;
-
-      allow update: if
-        signedIn()
-        && request.auth.uid == uid
-        && profileMatchesAccount(uid)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'username', 'bio', 'avatarBase64', 'activeBadge', 'updatedAt'
+          'username', 'bio', 'avatarBase64', 'activeBadge', 'updatedAt',
+          'backgroundUrl', 'backgroundType', 'claimedBadges'
         ])
         && request.resource.data.username is string
         && request.resource.data.username.size() >= 4
@@ -300,8 +286,98 @@ service cloud.firestore {
           'manyaw_user', 'anime_lovers', 'manhwa_lovers', 'donghua_lovers'
         ]
         && request.resource.data.updatedAt is int
+        && request.resource.data.get('backgroundUrl', '') is string
+        && request.resource.data.get('backgroundUrl', '').size() <= 4096
+        && request.resource.data.get('backgroundType', '') in ['', 'image', 'video']
+        && request.resource.data.get('claimedBadges', []) is list
+        && request.resource.data.get('claimedBadges', []).size() == 0
+        && request.resource.data.get('claimedBadges', []).hasOnly([
+          'anime_lovers', 'manhwa_lovers', 'donghua_lovers'
+        ]);
+
+      allow update: if
+        signedIn()
+        && request.auth.uid == uid
+        && profileMatchesAccount(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'username', 'bio', 'avatarBase64', 'activeBadge', 'updatedAt',
+          'backgroundUrl', 'backgroundType', 'badgeClaimed', 'claimedBadges'
+        ])
+        // A claimed badge cannot be reset or replaced by the client.
+        && request.resource.data.get(
+          'badgeClaimed', resource.data.get('badgeClaimed', false)
+        ) is bool
+        && (
+          resource.data.get('badgeClaimed', false) == false
+          || request.resource.data.get('badgeClaimed', false) == true
+        )
+        // Claimed badge IDs are append-only and restricted to the free badge catalog.
+        && request.resource.data.get('claimedBadges', []) is list
+        && request.resource.data.get('claimedBadges', []).size() <= 3
+        && request.resource.data.get('claimedBadges', []).hasOnly([
+          'anime_lovers', 'manhwa_lovers', 'donghua_lovers'
+        ])
+        && request.resource.data.get('claimedBadges', []).hasAll(
+          resource.data.get('claimedBadges', [])
+        )
+        // Normal claims append exactly one new ID. Legacy profiles whose
+        // activeBadge predates claimedBadges migrate that ID with the new claim.
+        && (
+          request.resource.data.get('claimedBadges', [])
+            == resource.data.get('claimedBadges', [])
+          || (
+            request.resource.data.get('claimedBadges', []).size()
+              == resource.data.get('claimedBadges', []).size() + 1
+            && !resource.data.get('claimedBadges', [])
+              .hasAny([request.resource.data.activeBadge])
+            && request.resource.data.get('claimedBadges', [])
+              .hasAny([request.resource.data.activeBadge])
+          )
+          || (
+            resource.data.get('activeBadge', 'manyaw_user') != 'manyaw_user'
+            && !resource.data.get('claimedBadges', []).hasAny([
+              resource.data.get('activeBadge', 'manyaw_user')
+            ])
+            && request.resource.data.get('claimedBadges', []).size()
+              == resource.data.get('claimedBadges', []).size() + 2
+            && request.resource.data.get('claimedBadges', []).hasAny([
+              resource.data.get('activeBadge', 'manyaw_user')
+            ])
+            && request.resource.data.get('claimedBadges', [])
+              .hasAny([request.resource.data.activeBadge])
+            && request.resource.data.activeBadge
+              != resource.data.get('activeBadge', 'manyaw_user')
+            && !resource.data.get('claimedBadges', [])
+              .hasAny([request.resource.data.activeBadge])
+          )
+        )
+        // An active badge change must be backed by the newly persisted claim.
+        && (
+          request.resource.data.activeBadge == resource.data.activeBadge
+          || (
+            request.resource.data.get('claimedBadges', []).size()
+              > resource.data.get('claimedBadges', []).size()
+            && request.resource.data.get('claimedBadges', [])
+              .hasAny([request.resource.data.activeBadge])
+          )
+        )
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 4
+        && request.resource.data.username.size() <= 24
+        && request.resource.data.username != 'ManYaw-User'
+        && request.resource.data.bio is string
+        && request.resource.data.bio.size() <= 160
+        && request.resource.data.avatarBase64 is string
+        && request.resource.data.avatarBase64.size() <= 180000
+        && request.resource.data.activeBadge in [
+          'manyaw_user', 'anime_lovers', 'manhwa_lovers', 'donghua_lovers'
+        ]
+        && request.resource.data.updatedAt is int
         && request.resource.data.get('ownerBadge', false)
-          == resource.data.get('ownerBadge', false);
+          == resource.data.get('ownerBadge', false)
+        && request.resource.data.get('backgroundUrl', '') is string
+        && request.resource.data.get('backgroundUrl', '').size() <= 4096
+        && request.resource.data.get('backgroundType', '') in ['', 'image', 'video'];
 
       allow delete: if false;
     }
