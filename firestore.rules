@@ -205,20 +205,18 @@ service cloud.firestore {
     match /public_chat_messages/{messageId} {
       allow read: if true;
 
+      // uid is optional for backward compatibility with v3 messages.
+      // New v4 clients must bind the author to the authenticated UID.
       allow create: if
         signedIn()
         && request.resource.data.keys().hasAll([
-          'username',
-          'deviceId',
-          'text',
-          'createdAt'
+          'username', 'deviceId', 'text', 'createdAt'
         ])
         && request.resource.data.keys().hasOnly([
-          'username',
-          'deviceId',
-          'text',
-          'createdAt'
+          'uid', 'username', 'deviceId', 'text', 'createdAt'
         ])
+        && (!('uid' in request.resource.data)
+          || request.resource.data.uid == request.auth.uid)
         && request.resource.data.username is string
         && request.resource.data.username.size() >= 4
         && request.resource.data.username.size() <= 24
@@ -233,6 +231,58 @@ service cloud.firestore {
         );
 
       allow update, delete: if false;
+    }
+
+    // Public profile: readable by the community, editable only by its owner.
+    // Owner Badge is deliberately immutable from client SDK requests;
+    // the Admin service account changes it outside these client rules.
+    match /public_profiles/{uid} {
+      allow read: if true;
+
+      allow create: if
+        signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'username', 'bio', 'avatarBase64', 'activeBadge', 'updatedAt'
+        ])
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 4
+        && request.resource.data.username.size() <= 24
+        && request.resource.data.bio is string
+        && request.resource.data.bio.size() <= 160
+        && request.resource.data.avatarBase64 is string
+        && request.resource.data.avatarBase64.size() <= 180000
+        && request.resource.data.activeBadge in [
+          'manyaw_user', 'anime_lovers', 'manhwa_lovers', 'donghua_lovers'
+        ]
+        && request.resource.data.updatedAt is int;
+
+      allow update: if
+        signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'username', 'bio', 'avatarBase64', 'activeBadge', 'updatedAt'
+        ])
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 4
+        && request.resource.data.username.size() <= 24
+        && request.resource.data.bio is string
+        && request.resource.data.bio.size() <= 160
+        && request.resource.data.avatarBase64 is string
+        && request.resource.data.avatarBase64.size() <= 180000
+        && request.resource.data.activeBadge in [
+          'manyaw_user', 'anime_lovers', 'manhwa_lovers', 'donghua_lovers'
+        ]
+        && request.resource.data.updatedAt is int
+        && request.resource.data.get('ownerBadge', false)
+          == resource.data.get('ownerBadge', false);
+
+      allow delete: if false;
+    }
+
+    // Admin audit log is private. Service-account writes bypass client rules.
+    match /admin_audit_logs/{logId} {
+      allow read, write: if false;
     }
 
     match /config/{docId} {
