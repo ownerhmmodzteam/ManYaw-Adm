@@ -27,6 +27,28 @@ service cloud.firestore {
         && deviceData(deviceId).get('banned', false) == false;
     }
 
+    function accountDeviceId(uid) {
+      return get(
+        /databases/$(database)/documents/accounts/$(uid)
+      ).data.deviceId;
+    }
+
+    function profileMatchesAccount(uid) {
+      return exists(
+        /databases/$(database)/documents/accounts/$(uid)
+      )
+        && accountDeviceId(uid) is string
+        && exists(
+          /databases/$(database)/documents/devices/$(accountDeviceId(uid))
+        )
+        && get(
+          /databases/$(database)/documents/devices/$(accountDeviceId(uid))
+        ).data.accountUid == uid
+        && request.resource.data.username == get(
+          /databases/$(database)/documents/devices/$(accountDeviceId(uid))
+        ).data.username;
+    }
+
     // Kunci akun: 1 email = 1 akun = 1 username.
     // BUKAN 1 device 1 akun: uninstall/install ulang (Device ID
     // berubah) lalu login email yang sama tidak ditolak dan tidak
@@ -242,6 +264,7 @@ service cloud.firestore {
       allow create: if
         signedIn()
         && request.auth.uid == uid
+        && profileMatchesAccount(uid)
         && request.resource.data.keys().hasOnly([
           'username', 'bio', 'avatarBase64', 'activeBadge', 'updatedAt'
         ])
@@ -261,6 +284,7 @@ service cloud.firestore {
       allow update: if
         signedIn()
         && request.auth.uid == uid
+        && profileMatchesAccount(uid)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'username', 'bio', 'avatarBase64', 'activeBadge', 'updatedAt'
         ])
