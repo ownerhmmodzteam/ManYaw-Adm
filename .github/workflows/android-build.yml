@@ -1,4 +1,4 @@
-name: ManYaw Admin Android Build
+name: ManYaw 4.0 Admin Dashboard Build
 
 on:
   workflow_dispatch:
@@ -53,7 +53,7 @@ jobs:
       - name: Upload Admin APK
         uses: actions/upload-artifact@v4
         with:
-          name: ManYaw-Admin-debug
+          name: ManYaw-Adm-4.0-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
