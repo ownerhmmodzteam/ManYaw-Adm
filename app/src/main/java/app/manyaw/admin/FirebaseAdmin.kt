@@ -757,8 +757,12 @@ object FirebaseAdmin {
                                 ?.getAsJsonArray("values")?.size() ?: 0) == 0
                         "badgeClaimed" -> oldValue.asJsonObject.get("booleanValue")?.asBoolean == true &&
                             currentValue?.asJsonObject?.get("booleanValue")?.asBoolean != true
-                        "activeBadge" -> currentValue == null ||
-                            currentValue.asJsonObject.get("stringValue")?.asString == "manyaw_user"
+                        "activeBadge" -> {
+                            val legacyBadge = oldValue.asJsonObject.get("stringValue")?.asString.orEmpty()
+                            val currentBadge = currentValue?.asJsonObject?.get("stringValue")?.asString.orEmpty()
+                            legacyBadge in setOf("manyaw_user", "anime_lovers", "manhwa_lovers", "donghua_lovers") &&
+                                (currentValue == null || currentBadge == "manyaw_user")
+                        }
                         "avatarBase64", "bio", "backgroundUrl", "backgroundType" ->
                             currentValue == null ||
                                 currentValue.asJsonObject.get("stringValue")?.asString.isNullOrBlank()
