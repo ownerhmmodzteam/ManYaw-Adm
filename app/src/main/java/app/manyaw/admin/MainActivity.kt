@@ -182,6 +182,9 @@ private fun formatLastSeenShort(millis: Long): String {
 @Composable
 private fun AdminApp() {
     var devices by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var profiles by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var ownerAudit by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    var ownerSearch by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<JsonObject?>(null) }
     var search by remember { mutableStateOf("") }
     val context = LocalContext.current
@@ -221,6 +224,8 @@ private fun AdminApp() {
         scope.launch {
             status = "Memuat dari Firebase..."
             devices = FirebaseAdmin.listDevices()
+            profiles = FirebaseAdmin.listPublicProfiles()
+            ownerAudit = FirebaseAdmin.listOwnerBadgeAudit()
             val cfg = FirebaseAdmin.getAppConfig()
             cfgUpdated = cfg.updated
             cfgClosed = cfg.closed
@@ -488,6 +493,101 @@ private fun AdminApp() {
                                         .height(48.dp),
                                     shape = RoundedCornerShape(12.dp),
                                 ) { Text("Kirim ke Semua User") }
+                            }
+
+                            SectionCard("Owner Badge") {
+                                val query = ownerSearch.trim().lowercase()
+                                val ownerMatches = if (query.isBlank()) {
+                                    profiles.filter { it.bool("ownerBadge") }
+                                } else {
+                                    profiles.filter {
+                                        it.str("username").lowercase().contains(query) ||
+                                            it.str("uid").lowercase().contains(query)
+                                    }
+                                }
+                                Text(
+                                    "${profiles.count { it.bool("ownerBadge") }} pemegang Owner Badge. " +
+                                        "Cari berdasarkan username atau Firebase User ID.",
+                                    color = TextFaint, fontSize = 12.sp,
+                                )
+                                AdminField(
+                                    value = ownerSearch,
+                                    onValueChange = { ownerSearch = it },
+                                    label = "Cari username / Firebase User ID",
+                                    singleLine = true,
+                                )
+                                if (ownerMatches.isEmpty()) {
+                                    Text(
+                                        if (query.isBlank()) "Belum ada pemegang Owner Badge."
+                                        else "Profil tidak ditemukan. User perlu menyimpan Public Profile dari Client.",
+                                        color = TextFaint, fontSize = 12.sp,
+                                    )
+                                }
+                                ownerMatches.take(8).forEach { profile ->
+                                    val targetUid = profile.str("uid")
+                                    val hasOwner = profile.bool("ownerBadge")
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                profile.str("username").ifBlank { "ManYaw User" },
+                                                color = TextMain,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 13.sp,
+                                            )
+                                            Text(
+                                                targetUid,
+                                                color = TextFaint,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    status = if (FirebaseAdmin.setOwnerBadge(
+                                                            targetUid, !hasOwner, clientEmail,
+                                                        )
+                                                    ) {
+                                                        if (hasOwner) "Owner Badge dicabut."
+                                                        else "Owner Badge diberikan."
+                                                    } else {
+                                                        FirebaseAdmin.lastError.ifBlank {
+                                                            "Gagal mengubah Owner Badge."
+                                                        }
+                                                    }
+                                                    profiles = FirebaseAdmin.listPublicProfiles()
+                                                    ownerAudit = FirebaseAdmin.listOwnerBadgeAudit()
+                                                }
+                                            },
+                                            enabled = targetUid.isNotBlank(),
+                                        ) {
+                                            Text(if (hasOwner) "Cabut" else "Berikan")
+                                        }
+                                    }
+                                }
+                                if (ownerAudit.isNotEmpty()) {
+                                    Text(
+                                        "Audit terbaru",
+                                        color = TextMain,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                    )
+                                    ownerAudit.take(5).forEach { log ->
+                                        Text(
+                                            (if (log.str("action") == "owner_badge_granted") "Diberikan" else "Dicabut") +
+                                                " · ${log.str("uid")} · ${log.str("actorEmail")}",
+                                            color = TextFaint,
+                                            fontSize = 10.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
 
                             Column(
