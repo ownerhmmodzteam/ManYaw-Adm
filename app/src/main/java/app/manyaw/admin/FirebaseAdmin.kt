@@ -770,7 +770,7 @@ object FirebaseAdmin {
                 val pageUrl = buildString {
                     append("https://firestore.googleapis.com/v1/projects/")
                     append(AdminConfig.PROJECT_ID)
-                    append("/databases/(default)/documents/public_chat_messages?pageSize=1000")
+                    append("/databases/(default)/documents/public_chat_messages?pageSize=300")
                     if (pageToken.isNotBlank()) {
                         append("&pageToken=")
                         append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
