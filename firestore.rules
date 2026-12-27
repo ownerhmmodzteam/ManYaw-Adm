@@ -248,6 +248,7 @@ service cloud.firestore {
         && request.resource.data.username is string
         && request.resource.data.username.size() >= 4
         && request.resource.data.username.size() <= 24
+        && request.resource.data.username != 'ManYaw-User'
         && request.resource.data.bio is string
         && request.resource.data.bio.size() <= 160
         && request.resource.data.avatarBase64 is string
@@ -266,6 +267,7 @@ service cloud.firestore {
         && request.resource.data.username is string
         && request.resource.data.username.size() >= 4
         && request.resource.data.username.size() <= 24
+        && request.resource.data.username != 'ManYaw-User'
         && request.resource.data.bio is string
         && request.resource.data.bio.size() <= 160
         && request.resource.data.avatarBase64 is string
