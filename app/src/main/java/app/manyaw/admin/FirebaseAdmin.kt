@@ -641,6 +641,125 @@ object FirebaseAdmin {
             }.getOrDefault(false)
         }
 
+
+    /**
+     * Migrasikan profil lama yang key dokumennya Device ID ke public_profiles/{auth.uid}.
+     * Service Account dipakai agar ownerBadge dan claimedBadges tetap terlindungi
+     * dari penulisan client biasa. Dokumen lama dihapus hanya setelah target berhasil.
+     */
+    suspend fun migrateLegacyPublicProfiles(): Int = withContext(Dispatchers.IO) {
+        lastError = ""
+        val token = accessToken() ?: return@withContext -1
+        runCatching {
+            val devices = listDevices()
+            var migrated = 0
+
+            fun readDocument(path: String): JsonObject? {
+                val req = Request.Builder()
+                    .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents/$path")
+                    .header("Authorization", "Bearer $token")
+                    .build()
+                return client.newCall(req).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    when {
+                        response.code == 404 -> null
+                        !response.isSuccessful -> {
+                            lastError = "Baca $path gagal (HTTP ${response.code})."
+                            null
+                        }
+                        else -> JsonParser.parseString(body).asJsonObject
+                    }
+                }
+            }
+
+            for (device in devices) {
+                val uid = device.get("accountUid")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                val deviceId = device.get("deviceId")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                if (uid.isBlank() || deviceId.isBlank() || uid == deviceId) continue
+
+                val legacy = readDocument("public_profiles/${java.net.URLEncoder.encode(deviceId, "UTF-8")}") ?: continue
+                val legacyFields = legacy.getAsJsonObject("fields") ?: continue
+                val target = readDocument("public_profiles/${java.net.URLEncoder.encode(uid, "UTF-8")}")
+                val targetFields = target?.getAsJsonObject("fields")
+
+                val transferable = listOf(
+                    "username", "bio", "avatarBase64", "activeBadge",
+                    "ownerBadge", "backgroundUrl", "backgroundType",
+                    "claimedBadges", "badgeClaimed", "updatedAt",
+                )
+                val patchFields = JsonObject()
+                val masks = mutableListOf<String>()
+
+                for (field in transferable) {
+                    val oldValue = legacyFields.get(field) ?: continue
+                    val currentValue = targetFields?.get(field)
+                    val shouldCopy = when (field) {
+                        "ownerBadge" -> oldValue.asJsonObject.get("booleanValue")?.asBoolean == true &&
+                            currentValue?.asJsonObject?.get("booleanValue")?.asBoolean != true
+                        "claimedBadges" -> currentValue == null ||
+                            currentValue.asJsonObject.getAsJsonArray("arrayValue")?.size() == 0
+                        "badgeClaimed" -> oldValue.asJsonObject.get("booleanValue")?.asBoolean == true &&
+                            currentValue?.asJsonObject?.get("booleanValue")?.asBoolean != true
+                        "activeBadge" -> currentValue == null ||
+                            currentValue.asJsonObject.get("stringValue")?.asString == "manyaw_user"
+                        "avatarBase64", "bio", "backgroundUrl", "backgroundType" ->
+                            currentValue == null ||
+                                currentValue.asJsonObject.get("stringValue")?.asString.isNullOrBlank()
+                        "username" -> currentValue == null ||
+                            currentValue.asJsonObject.get("stringValue")?.asString.isNullOrBlank()
+                        else -> currentValue == null
+                    }
+                    if (shouldCopy) {
+                        patchFields.add(field, oldValue.deepCopy())
+                        masks += field
+                    }
+                }
+
+                if (masks.isNotEmpty()) {
+                    val payload = JsonObject().apply { add("fields", patchFields) }
+                    val encodedUid = java.net.URLEncoder.encode(uid, "UTF-8")
+                    val request = if (target == null) {
+                        Request.Builder()
+                            .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents/public_profiles?documentId=$encodedUid")
+                            .header("Authorization", "Bearer $token")
+                            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                            .build()
+                    } else {
+                        val mask = masks.joinToString("&") {
+                            "updateMask.fieldPaths=" + java.net.URLEncoder.encode(it, "UTF-8")
+                        }
+                        Request.Builder()
+                            .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents/public_profiles/$encodedUid?$mask")
+                            .header("Authorization", "Bearer $token")
+                            .patch(payload.toString().toRequestBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    val written = client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            lastError = "Migrasi profil $deviceId ke UID gagal (HTTP ${response.code}): ${response.body?.string().orEmpty()}"
+                        }
+                        response.isSuccessful
+                    }
+                    if (!written) continue
+                }
+
+                // Jangan hapus dokumen lama jika target gagal atau belum ada field yang dipindahkan.
+                val delete = Request.Builder()
+                    .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents/public_profiles/${java.net.URLEncoder.encode(deviceId, "UTF-8")}")
+                    .header("Authorization", "Bearer $token")
+                    .delete()
+                    .build()
+                val deleted = client.newCall(delete).execute().use { it.isSuccessful || it.code == 404 }
+                if (deleted) migrated++
+                else lastError = "Profil UID berhasil disiapkan, tetapi dokumen lama $deviceId belum terhapus."
+            }
+            migrated
+        }.getOrElse {
+            lastError = "Migrasi profil lama gagal: ${it.message ?: it.javaClass.simpleName}"
+            -1
+        }
+    }
+
     /** Daftar profil publik untuk pencarian username / Firebase User ID. */
     suspend fun listPublicProfiles(): List<JsonObject> = withContext(Dispatchers.IO) {
         val token = accessToken() ?: return@withContext emptyList()
