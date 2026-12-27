@@ -496,6 +496,29 @@ private fun AdminApp() {
                             }
 
                             SectionCard("Owner Badge") {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            status = "Memigrasikan profil lama ke Firebase UID..."
+                                            val count = FirebaseAdmin.migrateLegacyPublicProfiles()
+                                            status = if (count >= 0) {
+                                                profiles = FirebaseAdmin.listPublicProfiles()
+                                                ownerAudit = FirebaseAdmin.listOwnerBadgeAudit()
+                                                "Migrasi selesai: $count profil dipulihkan berdasarkan Auth UID."
+                                            } else {
+                                                FirebaseAdmin.lastError.ifBlank { "Migrasi profil lama gagal." }
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Pulihkan Profil Lama ke Auth UID")
+                                }
+                                Text(
+                                    "Gunakan setelah update client untuk memindahkan profil lama yang masih memakai Device ID. Owner Badge, badge gratis, avatar, bio, dan background dipertahankan.",
+                                    color = TextFaint,
+                                    fontSize = 11.sp,
+                                )
                                 val query = ownerSearch.trim().lowercase()
                                 val ownerMatches = if (query.isBlank()) {
                                     profiles.filter { it.bool("ownerBadge") }
