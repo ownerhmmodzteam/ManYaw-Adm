@@ -215,7 +215,7 @@ private fun AdminApp() {
     var cfgUpdated by remember { mutableStateOf(false) }
     var cfgClosed by remember { mutableStateOf(true) }
     var cfgMaintenance by remember { mutableStateOf(false) }
-    var cfgVersion by remember { mutableStateOf("1.0") }
+    var cfgVersion by remember { mutableStateOf("4.0") }
     var cfgVersionCode by remember { mutableStateOf("0") }
     var cfgSha256 by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
