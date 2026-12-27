@@ -659,6 +659,26 @@ object FirebaseAdmin {
             }.toMap()
             var migrated = 0
 
+            fun stringField(fields: JsonObject?, key: String): String =
+                fields?.getAsJsonObject(key)?.get("stringValue")?.asString.orEmpty()
+
+            fun stringListField(fields: JsonObject?, key: String): List<String> =
+                fields?.getAsJsonObject(key)?.getAsJsonObject("arrayValue")
+                    ?.getAsJsonArray("values")
+                    ?.mapNotNull { value ->
+                        value.asJsonObject.get("stringValue")?.asString
+                    }.orEmpty()
+
+            fun badgeArray(values: List<String>): JsonObject {
+                val array = com.google.gson.JsonArray()
+                values.forEach { badge ->
+                    array.add(JsonObject().apply { addProperty("stringValue", badge) })
+                }
+                return JsonObject().apply {
+                    add("arrayValue", JsonObject().apply { add("values", array) })
+                }
+            }
+
             fun readDocument(path: String): JsonObject? {
                 val req = Request.Builder()
                     .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents/$path")
@@ -690,10 +710,41 @@ object FirebaseAdmin {
                 val transferable = listOf(
                     "username", "bio", "avatarBase64", "activeBadge",
                     "ownerBadge", "backgroundUrl", "backgroundType",
-                    "claimedBadges", "badgeClaimed", "updatedAt",
+                    "badgeClaimed", "updatedAt",
                 )
                 val patchFields = JsonObject()
                 val masks = mutableListOf<String>()
+
+                // Gabungkan seluruh Free Badge dari profil lama dan tujuan;
+                // jangan kehilangan badge ketika kedua dokumen sama-sama punya klaim.
+                val allowedBadges = setOf("anime_lovers", "manhwa_lovers", "donghua_lovers")
+                val mergedBadges = (
+                    stringListField(targetFields, "claimedBadges") +
+                        stringListField(legacyFields, "claimedBadges") +
+                        listOf(
+                            stringField(targetFields, "activeBadge"),
+                            stringField(legacyFields, "activeBadge"),
+                        )
+                    ).filter { it in allowedBadges }.distinct()
+                val currentBadges = (
+                    stringListField(targetFields, "claimedBadges") +
+                        stringField(targetFields, "activeBadge").takeIf { it in allowedBadges }.orEmpty()
+                    ).filter { it in allowedBadges }.distinct()
+                if (mergedBadges != currentBadges) {
+                    patchFields.add("claimedBadges", badgeArray(mergedBadges))
+                    masks += "claimedBadges"
+                }
+
+                // Beberapa build lama menyimpan Owner sebagai activeBadge.
+                val legacyActive = stringField(legacyFields, "activeBadge")
+                val targetOwner = targetFields?.getAsJsonObject("ownerBadge")
+                    ?.get("booleanValue")?.asBoolean == true
+                if (!targetOwner && legacyActive in setOf("owner", "owner_badge")) {
+                    patchFields.add("ownerBadge", JsonObject().apply {
+                        addProperty("booleanValue", true)
+                    })
+                    masks += "ownerBadge"
+                }
 
                 for (field in transferable) {
                     val oldValue = legacyFields.get(field) ?: continue
