@@ -652,6 +652,11 @@ object FirebaseAdmin {
         val token = accessToken() ?: return@withContext -1
         runCatching {
             val devices = listDevices()
+            val deviceToUid = devices.mapNotNull { device ->
+                val deviceId = device.get("deviceId")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                val uid = device.get("accountUid")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                if (deviceId.isNotBlank() && uid.isNotBlank()) deviceId to uid else null
+            }.toMap()
             var migrated = 0
 
             fun readDocument(path: String): JsonObject? {
@@ -758,6 +763,73 @@ object FirebaseAdmin {
                 if (deleted) migrated++
                 else lastError = "Profil UID berhasil disiapkan, tetapi dokumen lama $deviceId belum terhapus."
             }
+
+            // Satukan senderId/uid pesan lama yang masih menyimpan Device ID.
+            var pageToken = ""
+            do {
+                val pageUrl = buildString {
+                    append("https://firestore.googleapis.com/v1/projects/")
+                    append(AdminConfig.PROJECT_ID)
+                    append("/databases/(default)/documents/public_chat_messages?pageSize=1000")
+                    if (pageToken.isNotBlank()) {
+                        append("&pageToken=")
+                        append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                    }
+                }
+                val pageRequest = Request.Builder()
+                    .url(pageUrl)
+                    .header("Authorization", "Bearer $token")
+                    .build()
+                val page = client.newCall(pageRequest).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        lastError = "Muat histori chat untuk migrasi gagal (HTTP ${response.code})."
+                        null
+                    } else JsonParser.parseString(body).asJsonObject
+                } ?: break
+
+                val documents = page.getAsJsonArray("documents")
+                documents?.forEach { raw ->
+                    val doc = raw.asJsonObject
+                    val fields = doc.getAsJsonObject("fields") ?: return@forEach
+                    val deviceId = fields.getAsJsonObject("deviceId")
+                        ?.get("stringValue")?.asString.orEmpty()
+                    val senderId = fields.getAsJsonObject("senderId")
+                        ?.get("stringValue")?.asString.orEmpty()
+                    val storedUid = fields.getAsJsonObject("uid")
+                        ?.get("stringValue")?.asString.orEmpty()
+                    val ownerUid = listOf(senderId, deviceId, storedUid)
+                        .firstNotNullOfOrNull { deviceToUid[it] }
+                        ?: return@forEach
+                    if (senderId == ownerUid && storedUid == ownerUid) return@forEach
+
+                    val documentName = doc.get("name")?.asString.orEmpty()
+                    val messageId = documentName.substringAfterLast('/')
+                    if (messageId.isBlank()) return@forEach
+                    val payload = JsonObject().apply {
+                        add("fields", JsonObject().apply {
+                            add("uid", JsonObject().apply { addProperty("stringValue", ownerUid) })
+                            add("senderId", JsonObject().apply { addProperty("stringValue", ownerUid) })
+                        })
+                    }
+                    val encodedId = java.net.URLEncoder.encode(messageId, "UTF-8")
+                    val patch = Request.Builder()
+                        .url(
+                            "https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents/public_chat_messages/$encodedId" +
+                                "?updateMask.fieldPaths=uid&updateMask.fieldPaths=senderId"
+                        )
+                        .header("Authorization", "Bearer $token")
+                        .patch(payload.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    client.newCall(patch).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            lastError = "Migrasi identitas pesan $messageId gagal (HTTP ${response.code})."
+                        }
+                    }
+                }
+                pageToken = page.get("nextPageToken")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            } while (pageToken.isNotBlank())
+
             migrated
         }.getOrElse {
             lastError = "Migrasi profil lama gagal: ${it.message ?: it.javaClass.simpleName}"
