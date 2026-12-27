@@ -595,9 +595,14 @@ object FirebaseAdmin {
         )
     }
 
-    /** Ban/unban device di Firestore. */
+    /** Ban/unban device di Firestore melalui Service Account Admin. */
     suspend fun setBanned(deviceId: String, banned: Boolean): Boolean =
         withContext(Dispatchers.IO) {
+            lastError = ""
+            if (deviceId.isBlank()) {
+                lastError = "Device ID kosong."
+                return@withContext false
+            }
             val token = accessToken() ?: return@withContext false
             runCatching {
                 val payload = JsonObject().apply {
@@ -611,7 +616,7 @@ object FirebaseAdmin {
                     .url(
                         "https://firestore.googleapis.com/v1/projects/" +
                             "${AdminConfig.PROJECT_ID}/databases/(default)" +
-                            "/documents/devices/$deviceId" +
+                            "/documents/devices/${java.net.URLEncoder.encode(deviceId, "UTF-8")}" +
                             "?updateMask.fieldPaths=banned"
                     )
                     .header("Authorization", "Bearer $token")
@@ -619,12 +624,20 @@ object FirebaseAdmin {
                         payload.toString()
                             .toRequestBody("application/json".toMediaType())
                     ).build()
-                client.newCall(req).execute().use { r ->
-                    if (!r.isSuccessful) {
-                        lastError = "Ban/unban gagal (HTTP ${r.code})."
+                client.newCall(req).execute().use { response ->
+                    val responseBody = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val detail = runCatching {
+                            JsonParser.parseString(responseBody).asJsonObject
+                                .getAsJsonObject("error")?.get("message")?.asString
+                        }.getOrNull()
+                        lastError = "Ban/unban gagal (HTTP ${response.code})" +
+                            (detail?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: ".")
                     }
-                    r.isSuccessful
+                    response.isSuccessful
                 }
+            }.onFailure { error ->
+                lastError = "Ban/unban gagal: ${error.localizedMessage ?: error.javaClass.simpleName}"
             }.getOrDefault(false)
         }
 
