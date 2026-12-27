@@ -745,4 +745,36 @@ object FirebaseAdmin {
         }
     }
 
+
+    /** Riwayat pemberian/pencabutan Owner Badge untuk audit Admin. */
+    suspend fun listOwnerBadgeAudit(): List<JsonObject> = withContext(Dispatchers.IO) {
+        val token = accessToken() ?: return@withContext emptyList()
+        runCatching {
+            val req = Request.Builder()
+                .url(
+                    "https://firestore.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                        "/documents/admin_audit_logs?pageSize=50"
+                )
+                .header("Authorization", "Bearer $token")
+                .build()
+            client.newCall(req).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) return@use emptyList()
+                val docs = JsonParser.parseString(body).asJsonObject
+                    .getAsJsonArray("documents") ?: return@use emptyList()
+                docs.map { raw ->
+                    val doc = raw.asJsonObject
+                    val fields = doc.getAsJsonObject("fields")
+                    JsonObject().apply {
+                        addProperty("uid", fields.scalar("uid"))
+                        addProperty("action", fields.scalar("action"))
+                        addProperty("actorEmail", fields.scalar("actorEmail"))
+                        addProperty("createdAt", fields.scalar("createdAt").toLongOrNull() ?: 0L)
+                    }
+                }.sortedByDescending { it.get("createdAt")?.asLong ?: 0L }
+            }
+        }.getOrDefault(emptyList())
+    }
+
 }
