@@ -697,7 +697,8 @@ object FirebaseAdmin {
                         "ownerBadge" -> oldValue.asJsonObject.get("booleanValue")?.asBoolean == true &&
                             currentValue?.asJsonObject?.get("booleanValue")?.asBoolean != true
                         "claimedBadges" -> currentValue == null ||
-                            currentValue.asJsonObject.getAsJsonArray("arrayValue")?.size() == 0
+                            (currentValue.asJsonObject.getAsJsonObject("arrayValue")
+                                ?.getAsJsonArray("values")?.size() ?: 0) == 0
                         "badgeClaimed" -> oldValue.asJsonObject.get("booleanValue")?.asBoolean == true &&
                             currentValue?.asJsonObject?.get("booleanValue")?.asBoolean != true
                         "activeBadge" -> currentValue == null ||
@@ -715,6 +716,10 @@ object FirebaseAdmin {
                     }
                 }
 
+                if (target == null && masks.isEmpty()) {
+                    // Tidak ada field legacy yang aman untuk dipulihkan; jangan hapus sumber.
+                    continue
+                }
                 if (masks.isNotEmpty()) {
                     val payload = JsonObject().apply { add("fields", patchFields) }
                     val encodedUid = java.net.URLEncoder.encode(uid, "UTF-8")
