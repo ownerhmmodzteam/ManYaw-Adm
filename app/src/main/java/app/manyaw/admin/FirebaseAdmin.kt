@@ -627,4 +627,122 @@ object FirebaseAdmin {
                 }
             }.getOrDefault(false)
         }
+
+    /** Daftar profil publik untuk pencarian username / Firebase User ID. */
+    suspend fun listPublicProfiles(): List<JsonObject> = withContext(Dispatchers.IO) {
+        val token = accessToken() ?: return@withContext emptyList()
+        runCatching {
+            val req = Request.Builder()
+                .url(
+                    "https://firestore.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                        "/documents/public_profiles?pageSize=200"
+                )
+                .header("Authorization", "Bearer $token")
+                .build()
+            client.newCall(req).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    lastError = "Muat profil publik gagal (HTTP ${response.code})."
+                    return@use emptyList()
+                }
+                val docs = JsonParser.parseString(body).asJsonObject
+                    .getAsJsonArray("documents") ?: return@use emptyList()
+                docs.map { raw ->
+                    val doc = raw.asJsonObject
+                    val fields = doc.getAsJsonObject("fields")
+                    val uid = doc.get("name")?.asString?.substringAfterLast('/').orEmpty()
+                    JsonObject().apply {
+                        addProperty("uid", uid)
+                        addProperty("username", fields.scalar("username"))
+                        addProperty("bio", fields.scalar("bio"))
+                        addProperty("activeBadge", fields.scalar("activeBadge"))
+                        addProperty("ownerBadge", fields.bool("ownerBadge"))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Owner Badge hanya dapat dikelola dari Admin Dashboard.
+     * Setiap perubahan dicatat ke admin_audit_logs.
+     */
+    suspend fun setOwnerBadge(
+        uid: String,
+        enabled: Boolean,
+        actorEmail: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) {
+            lastError = "Firebase User ID kosong."
+            return@withContext false
+        }
+        val token = accessToken() ?: return@withContext false
+        runCatching {
+            val payload = JsonObject().apply {
+                add("fields", JsonObject().apply {
+                    add("ownerBadge", JsonObject().apply {
+                        addProperty("booleanValue", enabled)
+                    })
+                })
+            }
+            val req = Request.Builder()
+                .url(
+                    "https://firestore.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                        "/documents/public_profiles/$uid" +
+                        "?updateMask.fieldPaths=ownerBadge"
+                )
+                .header("Authorization", "Bearer $token")
+                .patch(
+                    payload.toString()
+                        .toRequestBody("application/json".toMediaType())
+                )
+                .build()
+            val updated = client.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) {
+                    lastError = "Perubahan Owner Badge gagal (HTTP ${response.code})."
+                }
+                response.isSuccessful
+            }
+            if (!updated) return@runCatching false
+
+            val audit = JsonObject().apply {
+                add("fields", JsonObject().apply {
+                    add("uid", JsonObject().apply { addProperty("stringValue", uid) })
+                    add("action", JsonObject().apply {
+                        addProperty("stringValue", if (enabled) "owner_badge_granted" else "owner_badge_revoked")
+                    })
+                    add("actorEmail", JsonObject().apply {
+                        addProperty("stringValue", actorEmail)
+                    })
+                    add("createdAt", JsonObject().apply {
+                        addProperty("integerValue", System.currentTimeMillis().toString())
+                    })
+                })
+            }
+            val auditReq = Request.Builder()
+                .url(
+                    "https://firestore.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                        "/documents/admin_audit_logs?documentId=${java.util.UUID.randomUUID()}"
+                )
+                .header("Authorization", "Bearer $token")
+                .post(
+                    audit.toString()
+                        .toRequestBody("application/json".toMediaType())
+                )
+                .build()
+            client.newCall(auditReq).execute().use { response ->
+                if (!response.isSuccessful) {
+                    lastError = "Badge berubah, tetapi audit log gagal disimpan (HTTP ${response.code})."
+                }
+            }
+            true
+        }.getOrElse {
+            lastError = "Perubahan Owner Badge gagal: ${it.message ?: "kesalahan jaringan"}"
+            false
+        }
+    }
+
 }
