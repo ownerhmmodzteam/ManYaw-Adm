@@ -1,0 +1,630 @@
+package app.manyaw.admin
+
+import android.util.Base64
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.security.KeyFactory
+import java.security.Signature
+import java.security.spec.PKCS8EncodedKeySpec
+
+/**
+ * Konfigurasi Firebase Admin.
+ *
+ * GANTI nilai di bawah dengan isi private key dari file JSON
+ * service account (Project Settings -> Service Accounts ->
+ * Generate new private key), yaitu nilai field "private_key".
+ * JANGAN sebar aplikasi admin yang sudah berisi private key asli.
+ */
+object AdminConfig {
+    const val PROJECT_ID = "manyaw-apps"
+    // Nilai awal placeholder; admin bisa mengisi lewat aplikasi
+    // (tersimpan lokal di HP admin) tanpa build ulang.
+    var CLIENT_EMAIL = "Taruh_Client_Email"
+    var PRIVATE_KEY = "Taruh_Private_key"
+}
+
+object FirebaseAdmin {
+    private val client = OkHttpClient()
+    private var cachedToken: String? = null
+    private var tokenExpiry = 0L
+
+    /** Pesan error terakhir (tanpa nilai rahasia) untuk ditampilkan di UI. */
+    var lastError: String = ""
+        private set
+
+    /** Panggil saat kredensial diganti agar token lama tidak dipakai. */
+    fun invalidateToken() {
+        cachedToken = null
+        tokenExpiry = 0L
+        lastError = ""
+    }
+
+    /**
+     * Normalisasi private key dari file JSON service account.
+     * Di JSON, baris baru ditulis sebagai dua karakter backslash + n,
+     * contoh: -----BEGIN PRIVATE KEY-----\\nMIIE...\\n-----END PRIVATE KEY-----\\n
+     * Itu normal dan TIDAK perlu dihapus manual: fungsi ini membuang
+     * penanda BEGIN/END, urutan backslash-n, tanda kutip, dan semua
+     * whitespace, menyisakan Base64 murni untuk didekode.
+     */
+    fun normalizePrivateKey(raw: String): String = raw.trim()
+        .trim('"', ',', ' ')
+        .replace("-----BEGIN PRIVATE KEY-----", "")
+        .replace("-----END PRIVATE KEY-----", "")
+        .replace("\\n", "")
+        .replace("\\r", "")
+        .filter { !it.isWhitespace() && it != '"' }
+
+    private fun b64Url(data: ByteArray): String =
+        Base64.encodeToString(
+            data, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+
+    /** OAuth2 access token dari service account (JWT RS256). */
+    suspend fun accessToken(): String? = withContext(Dispatchers.IO) {
+        if (AdminConfig.PRIVATE_KEY == "Taruh_Private_key" ||
+            AdminConfig.PRIVATE_KEY.isBlank() ||
+            !AdminConfig.CLIENT_EMAIL.contains("@")
+        ) {
+            lastError = "Client Email / Private Key belum terisi benar."
+            return@withContext null
+        }
+        cachedToken?.takeIf { System.currentTimeMillis() < tokenExpiry }
+            ?.let { return@withContext it }
+        runCatching {
+            val now = System.currentTimeMillis() / 1000
+            val header = b64Url("""{"alg":"RS256","typ":"JWT"}""".toByteArray())
+            val claims = b64Url(
+                JsonObject().apply {
+                    addProperty("iss", AdminConfig.CLIENT_EMAIL)
+                    addProperty(
+                        "scope",
+                        "https://www.googleapis.com/auth/firebase.messaging " +
+                            "https://www.googleapis.com/auth/datastore " +
+                            "https://www.googleapis.com/auth/identitytoolkit",
+                    )
+                    addProperty("aud", "https://oauth2.googleapis.com/token")
+                    addProperty("iat", now)
+                    addProperty("exp", now + 3600)
+                }.toString().toByteArray()
+            )
+            val unsigned = "$header.$claims"
+            val pem = normalizePrivateKey(AdminConfig.PRIVATE_KEY)
+            val keyBytes = Base64.decode(pem, Base64.DEFAULT)
+            val privateKey = KeyFactory.getInstance("RSA")
+                .generatePrivate(PKCS8EncodedKeySpec(keyBytes))
+            val signer = Signature.getInstance("SHA256withRSA")
+            signer.initSign(privateKey)
+            signer.update(unsigned.toByteArray())
+            val jwt = "$unsigned.${b64Url(signer.sign())}"
+            val body = "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer" +
+                "&assertion=$jwt"
+            val req = Request.Builder()
+                .url("https://oauth2.googleapis.com/token")
+                .post(
+                    body.toRequestBody(
+                        "application/x-www-form-urlencoded".toMediaType()
+                    )
+                ).build()
+            client.newCall(req).execute().use { r ->
+                val text = r.body?.string().orEmpty()
+                val obj = runCatching {
+                    JsonParser.parseString(text).asJsonObject
+                }.getOrNull()
+                val token = obj?.get("access_token")?.asString
+                if (token != null) {
+                    cachedToken = token
+                    tokenExpiry = System.currentTimeMillis() + 50 * 60 * 1000L
+                    lastError = ""
+                } else {
+                    lastError = "Login Firebase gagal (HTTP ${r.code}). " +
+                        "Periksa Client Email dan Private Key terbaru."
+                }
+                token
+            }
+        }.onFailure {
+            lastError = "Private Key tidak terbaca. Tempel apa adanya " +
+                "dari file JSON, termasuk bagian BEGIN/END."
+        }.getOrNull()
+    }
+
+    /** Kirim notifikasi FCM ke topic semua user atau token device. */
+    suspend fun sendNotification(
+        title: String, body: String, targetToken: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val token = accessToken() ?: return@withContext false
+        runCatching {
+            val message = JsonObject().apply {
+                if (targetToken.isNullOrBlank()) {
+                    addProperty("topic", "manyaw_all")
+                } else {
+                    addProperty("token", targetToken)
+                }
+                add("notification", JsonObject().apply {
+                    addProperty("title", title)
+                    addProperty("body", body)
+                })
+                add("data", JsonObject().apply {
+                    addProperty("title", title)
+                    addProperty("body", body)
+                })
+                add("android", JsonObject().apply {
+                    addProperty("priority", "HIGH")
+                    add("notification", JsonObject().apply {
+                        addProperty("channel_id", "manyaw_updates")
+                        addProperty("sound", "default")
+                    })
+                })
+            }
+            val payload = JsonObject().apply { add("message", message) }
+            val req = Request.Builder()
+                .url(
+                    "https://fcm.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/messages:send"
+                )
+                .header("Authorization", "Bearer $token")
+                .post(
+                    payload.toString()
+                        .toRequestBody("application/json".toMediaType())
+                ).build()
+            client.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) {
+                    lastError = "Kirim notifikasi gagal (HTTP ${r.code})."
+                }
+                r.isSuccessful
+            }
+        }.getOrDefault(false)
+    }
+
+    // ---- Parsing defensif nilai Firestore REST ----
+    // Field client bisa berubah tipe antar versi (string/integer/
+    // timestamp/array string/array map); semua dibaca aman di sini
+    // agar satu field aneh tidak mengosongkan seluruh daftar device.
+
+    private fun JsonObject?.field(key: String): JsonObject? =
+        this?.get(key)?.takeIf { it.isJsonObject }?.asJsonObject
+
+    /** Nilai skalar Firestore sebagai String, apa pun tipe aslinya. */
+    private fun JsonObject?.scalar(key: String): String {
+        val v = field(key) ?: return ""
+        return listOf(
+            "stringValue", "integerValue", "doubleValue",
+            "timestampValue", "booleanValue",
+        ).firstNotNullOfOrNull { k ->
+            v.get(k)?.takeIf { !it.isJsonNull }?.let {
+                runCatching { it.asString }.getOrNull()
+            }
+        }?.trim().orEmpty()
+    }
+
+    private fun JsonObject?.firstScalar(vararg keys: String): String =
+        keys.firstNotNullOfOrNull { k -> scalar(k).ifBlank { null } }
+            .orEmpty()
+
+    private fun JsonObject?.bool(key: String): Boolean {
+        val v = field(key) ?: return false
+        v.get("booleanValue")?.let {
+            return runCatching { it.asBoolean }.getOrDefault(false)
+        }
+        return scalar(key).equals("true", ignoreCase = true)
+    }
+
+    /** Epoch millis dari integer/double/timestamp/string; 0 bila tidak ada. */
+    private fun JsonObject?.epochMillis(vararg keys: String): Long {
+        for (key in keys) {
+            val raw = scalar(key)
+            if (raw.isBlank()) continue
+            raw.toLongOrNull()?.let { n ->
+                // Detik vs millis: millis sekarang ~1,7e12, detik ~1,7e9.
+                return if (n in 1_000_000_000L until 100_000_000_000L) {
+                    n * 1000L
+                } else n
+            }
+            raw.toDoubleOrNull()?.let { return it.toLong() }
+            // timestampValue RFC3339, mis. 2026-12-21T15:00:00Z
+            runCatching {
+                java.time.Instant.parse(raw).toEpochMilli()
+            }.getOrNull()?.let { return it }
+        }
+        return 0L
+    }
+
+    /** Satu item history (string polos atau map) jadi teks terbaca. */
+    private fun historyItemText(value: JsonObject): String? {
+        value.get("stringValue")?.let {
+            return runCatching { it.asString }.getOrNull()
+                ?.trim()?.ifBlank { null }
+        }
+        val map = value.getAsJsonObject("mapValue")
+            ?.getAsJsonObject("fields") ?: return null
+        val title = map.firstScalar("title", "name", "judul")
+        if (title.isBlank()) return null
+        val detail = listOf(
+            map.firstScalar("episode", "ep").let {
+                if (it.isBlank()) "" else "Episode $it"
+            },
+            map.firstScalar("chapter", "bab").let {
+                if (it.isBlank()) "" else "Chapter $it"
+            },
+            map.firstScalar("type", "kind", "source"),
+        ).filter { it.isNotBlank() }
+        return if (detail.isEmpty()) title
+        else "$title — ${detail.joinToString(" · ")}"
+    }
+
+    /** Daftar history dari field array/string/map, defensif. */
+    private fun JsonObject?.historyList(vararg keys: String): List<String> {
+        for (key in keys) {
+            val v = field(key) ?: continue
+            val values = v.getAsJsonObject("arrayValue")
+                ?.getAsJsonArray("values")
+            if (values != null) {
+                val items = values.mapNotNull {
+                    it.takeIf { e -> e.isJsonObject }
+                        ?.asJsonObject?.let(::historyItemText)
+                }
+                if (items.isNotEmpty()) return items
+                continue
+            }
+            val text = scalar(key)
+            if (text.isNotBlank()) {
+                return text.lines().map { it.trim() }
+                    .filter { it.isNotBlank() }
+            }
+        }
+        return emptyList()
+    }
+
+    /** Daftar device dari Firestore (REST, service account). */
+    suspend fun listDevices(): List<JsonObject> = withContext(Dispatchers.IO) {
+        val token = accessToken() ?: return@withContext emptyList()
+        runCatching {
+            val req = Request.Builder()
+                .url(
+                    "https://firestore.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                        "/documents/devices?pageSize=200"
+                )
+                .header("Authorization", "Bearer $token")
+                .build()
+            client.newCall(req).execute().use { r ->
+                val text = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    lastError = "Muat device gagal (HTTP ${r.code})."
+                    return@use emptyList()
+                }
+                val obj = JsonParser.parseString(text).asJsonObject
+                val devices = obj.getAsJsonArray("documents")?.map { doc ->
+                    val docObj = doc.asJsonObject
+                    val fields = docObj.getAsJsonObject("fields")
+                    // ID dokumen sebagai cadangan bila field deviceId kosong.
+                    val docId = docObj.get("name")?.asString
+                        ?.substringAfterLast('/') ?: ""
+                    val reading = fields.historyList(
+                        "history", "readingHistory",
+                    )
+                    val watching = fields.historyList(
+                        "watchHistory", "watchingHistory",
+                    )
+                    JsonObject().apply {
+                        addProperty(
+                            "deviceId",
+                            fields.scalar("deviceId").ifBlank { docId },
+                        )
+                        addProperty("username", fields.scalar("username"))
+                        addProperty(
+                            "accountEmail",
+                            fields.firstScalar("accountEmail", "email"),
+                        )
+                        addProperty(
+                            "accountUid",
+                            fields.firstScalar("accountUid", "uid"),
+                        )
+                        addProperty(
+                            "appVersion",
+                            fields.firstScalar("appVersion", "version"),
+                        )
+                        addProperty(
+                            "fcmToken", fields.scalar("fcmToken"),
+                        )
+                        addProperty("banned", fields.bool("banned"))
+                        addProperty(
+                            "lastSeen",
+                            fields.epochMillis(
+                                "lastSeen", "lastActive", "lastOnline",
+                                "updatedAt",
+                            ),
+                        )
+                        addProperty(
+                            "latestRecent",
+                            fields.firstScalar(
+                                "latestRecent", "recentTitle",
+                                "lastTitle", "recent",
+                            ),
+                        )
+                        addProperty(
+                            "historyText", reading.joinToString("\n"),
+                        )
+                        addProperty("historyCount", reading.size)
+                        addProperty(
+                            "watchHistoryText",
+                            watching.joinToString("\n"),
+                        )
+                        addProperty("watchHistoryCount", watching.size)
+                    }
+                } ?: emptyList()
+                // Terbaru terlihat di atas; yang belum pernah terlihat
+                // (lastSeen 0) jatuh ke bawah.
+                devices.sortedByDescending {
+                    it.get("lastSeen")?.asLong ?: 0L
+                }
+            }
+        }.onFailure {
+            if (lastError.isBlank()) {
+                lastError = "Muat device gagal: " +
+                    (it.message ?: "kesalahan jaringan")
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** Ganti username user dari admin (service account, bypass rules). */
+    suspend fun setUsername(deviceId: String, newName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val token = accessToken() ?: return@withContext false
+            runCatching {
+                val payload = JsonObject().apply {
+                    add("fields", JsonObject().apply {
+                        add("username", JsonObject().apply {
+                            addProperty("stringValue", newName)
+                        })
+                    })
+                }
+                val req = Request.Builder()
+                    .url(
+                        "https://firestore.googleapis.com/v1/projects/" +
+                            "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                            "/documents/devices/$deviceId" +
+                            "?updateMask.fieldPaths=username"
+                    )
+                    .header("Authorization", "Bearer $token")
+                    .patch(
+                        payload.toString()
+                            .toRequestBody("application/json".toMediaType())
+                    ).build()
+                client.newCall(req).execute().use { r ->
+                    if (!r.isSuccessful) {
+                        lastError = "Ganti nama gagal (HTTP ${r.code})."
+                    }
+                    r.isSuccessful
+                }
+            }.getOrDefault(false)
+        }
+
+    data class AppConfig(
+        val updated: Boolean = false,
+        val closed: Boolean = true,
+        val maintenance: Boolean = false,
+        val version: String = "1.0",
+        val versionCode: Long = 0,
+        val sha256: String = "",
+    )
+
+    suspend fun getAppConfig(): AppConfig = withContext(Dispatchers.IO) {
+        val token = accessToken() ?: return@withContext AppConfig()
+        runCatching {
+            val req = Request.Builder()
+                .url(
+                    "https://firestore.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                        "/documents/config/app"
+                )
+                .header("Authorization", "Bearer $token")
+                .build()
+            client.newCall(req).execute().use { r ->
+                val fields = JsonParser.parseString(
+                    r.body?.string().orEmpty()
+                ).asJsonObject.getAsJsonObject("fields")
+                fun bool(key: String, def: Boolean) = fields
+                    ?.getAsJsonObject(key)?.get("booleanValue")
+                    ?.asBoolean ?: def
+                AppConfig(
+                    updated = bool("updated", false),
+                    closed = bool("closed", true),
+                    maintenance = bool("maintenance", false),
+                    version = fields?.getAsJsonObject("version")
+                        ?.get("stringValue")?.asString ?: "1.0",
+                    versionCode = fields?.getAsJsonObject("versionCode")
+                        ?.get("integerValue")?.asString
+                        ?.toLongOrNull() ?: 0,
+                    sha256 = fields?.getAsJsonObject("sha256")
+                        ?.get("stringValue")?.asString ?: "",
+                )
+            }
+        }.getOrDefault(AppConfig())
+    }
+
+    suspend fun setAppConfig(config: AppConfig): Boolean =
+        withContext(Dispatchers.IO) {
+            val token = accessToken() ?: return@withContext false
+            runCatching {
+                fun boolField(v: Boolean) = JsonObject().apply {
+                    addProperty("booleanValue", v)
+                }
+                val payload = JsonObject().apply {
+                    add("fields", JsonObject().apply {
+                        add("updated", boolField(config.updated))
+                        add("closed", boolField(config.closed))
+                        add("maintenance", boolField(config.maintenance))
+                        add("version", JsonObject().apply {
+                            addProperty("stringValue", config.version)
+                        })
+                        add("versionCode", JsonObject().apply {
+                            addProperty(
+                                "integerValue",
+                                config.versionCode.toString(),
+                            )
+                        })
+                        add("sha256", JsonObject().apply {
+                            addProperty("stringValue", config.sha256)
+                        })
+                    })
+                }
+                val req = Request.Builder()
+                    .url(
+                        "https://firestore.googleapis.com/v1/projects/" +
+                            "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                            "/documents/config/app" +
+                            "?updateMask.fieldPaths=updated" +
+                            "&updateMask.fieldPaths=closed" +
+                            "&updateMask.fieldPaths=maintenance" +
+                            "&updateMask.fieldPaths=version" +
+                            "&updateMask.fieldPaths=versionCode" +
+                            "&updateMask.fieldPaths=sha256"
+                    )
+                    .header("Authorization", "Bearer $token")
+                    .patch(
+                        payload.toString()
+                            .toRequestBody("application/json".toMediaType())
+                    ).build()
+                client.newCall(req).execute().use { r ->
+                    if (!r.isSuccessful) {
+                        lastError = "Simpan pengaturan gagal " +
+                            "(HTTP ${r.code})."
+                    }
+                    r.isSuccessful
+                }
+            }.getOrDefault(false)
+        }
+
+    data class DeleteResult(
+        val deviceDeleted: Boolean,
+        val accountDeleted: Boolean,
+        val authDeleted: Boolean?,
+        val message: String,
+    )
+
+    /**
+     * Hapus data user total (service account, bypass rules):
+     * user Firebase Auth (bila uid ada) lalu dokumen
+     * accounts/{uid} + devices/{deviceId}. Auth dihapus dulu agar
+     * bila Firestore gagal, device masih tampil di Admin dan
+     * penghapusan bisa diulang. Dokumen yang sudah tidak ada
+     * (404) dianggap berhasil. Client yang datanya terhapus akan
+     * memperlakukan dirinya seperti akun baru.
+     */
+    suspend fun deleteUserData(
+        deviceId: String, uid: String,
+    ): DeleteResult = withContext(Dispatchers.IO) {
+        val token = accessToken() ?: return@withContext DeleteResult(
+            false, false, null,
+            lastError.ifBlank { "Kredensial Admin belum benar." },
+        )
+        fun deleteDoc(path: String): Boolean = runCatching {
+            val req = Request.Builder()
+                .url(
+                    "https://firestore.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                        "/documents/$path"
+                )
+                .header("Authorization", "Bearer $token")
+                .delete().build()
+            client.newCall(req).execute().use { r ->
+                r.isSuccessful || r.code == 404
+            }
+        }.getOrDefault(false)
+
+        var authDeleted: Boolean? = null
+        var authNote = ""
+        if (uid.isNotBlank()) {
+            authDeleted = runCatching {
+                val payload = JsonObject().apply {
+                    addProperty("localId", uid)
+                }
+                val req = Request.Builder()
+                    .url(
+                        "https://identitytoolkit.googleapis.com/v1/" +
+                            "projects/${AdminConfig.PROJECT_ID}" +
+                            "/accounts:delete"
+                    )
+                    .header("Authorization", "Bearer $token")
+                    .post(
+                        payload.toString().toRequestBody(
+                            "application/json".toMediaType()
+                        )
+                    ).build()
+                client.newCall(req).execute().use { r ->
+                    if (!r.isSuccessful && r.code != 404) {
+                        authNote = " User Auth gagal dihapus " +
+                            "(HTTP ${r.code}); email masih terdaftar, " +
+                            "user masuk lagi dengan email+password " +
+                            "sebagai ikatan baru."
+                    }
+                    r.isSuccessful || r.code == 404
+                }
+            }.getOrDefault(false)
+            if (authDeleted == false && authNote.isBlank()) {
+                authNote = " User Auth gagal dihapus (jaringan); " +
+                    "email mungkin masih terdaftar."
+            }
+        } else {
+            authNote = " Device ini tidak punya uid akun, " +
+                "tidak ada user Auth yang dihapus."
+        }
+        val accountDeleted = uid.isBlank() ||
+            deleteDoc("accounts/$uid")
+        val deviceDeleted = deviceId.isNotBlank() &&
+            deleteDoc("devices/$deviceId")
+        val ok = deviceDeleted && accountDeleted
+        DeleteResult(
+            deviceDeleted, accountDeleted, authDeleted,
+            if (ok) {
+                "Data user terhapus. Di client, user akan " +
+                    "diperlakukan seperti akun baru (daftar ulang)." +
+                    authNote
+            } else {
+                "Hapus data user belum tuntas " +
+                    "(device=$deviceDeleted, akun=$accountDeleted). " +
+                    "Coba lagi dari detail device ini." + authNote
+            },
+        )
+    }
+
+    /** Ban/unban device di Firestore. */
+    suspend fun setBanned(deviceId: String, banned: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            val token = accessToken() ?: return@withContext false
+            runCatching {
+                val payload = JsonObject().apply {
+                    add("fields", JsonObject().apply {
+                        add("banned", JsonObject().apply {
+                            addProperty("booleanValue", banned)
+                        })
+                    })
+                }
+                val req = Request.Builder()
+                    .url(
+                        "https://firestore.googleapis.com/v1/projects/" +
+                            "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                            "/documents/devices/$deviceId" +
+                            "?updateMask.fieldPaths=banned"
+                    )
+                    .header("Authorization", "Bearer $token")
+                    .patch(
+                        payload.toString()
+                            .toRequestBody("application/json".toMediaType())
+                    ).build()
+                client.newCall(req).execute().use { r ->
+                    if (!r.isSuccessful) {
+                        lastError = "Ban/unban gagal (HTTP ${r.code})."
+                    }
+                    r.isSuccessful
+                }
+            }.getOrDefault(false)
+        }
+}

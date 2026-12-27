@@ -1,0 +1,252 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function deviceExists(deviceId) {
+      return exists(
+        /databases/$(database)/documents/devices/$(deviceId)
+      );
+    }
+
+    function deviceData(deviceId) {
+      return get(
+        /databases/$(database)/documents/devices/$(deviceId)
+      ).data;
+    }
+
+    function registeredDevice(deviceId, username) {
+      return signedIn()
+        && deviceExists(deviceId)
+        && deviceData(deviceId).username == username
+        && deviceData(deviceId).accountUid == request.auth.uid
+        && deviceData(deviceId).get('banned', false) == false;
+    }
+
+    // Kunci akun: 1 email = 1 akun = 1 username.
+    // BUKAN 1 device 1 akun: uninstall/install ulang (Device ID
+    // berubah) lalu login email yang sama tidak ditolak dan tidak
+    // perlu OTP; pemilik akun boleh memperbarui deviceId ke device
+    // terbaru. Username dan email tetap terkunci.
+    match /accounts/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+
+      allow create: if
+        signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.deviceId is string
+        && request.resource.data.deviceId.size() > 0
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 4
+        && request.resource.data.username.size() <= 24
+        && request.resource.data.username != 'ManYaw-User';
+
+      // Pemilik boleh mengganti deviceId (migrasi/reinstall) dan
+      // menulis library (history + favorit baca/tonton per akun,
+      // dipulihkan saat login email sama di install baru).
+      // Username hanya boleh diisi bila sebelumnya kosong/placeholder;
+      // email dan uid tidak bisa berubah.
+      allow update: if
+        signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.deviceId is string
+        && request.resource.data.deviceId.size() > 0
+        && request.resource.data.get('email', null)
+          == resource.data.get('email', null)
+        && (!('library' in request.resource.data)
+          || request.resource.data.library is map)
+        && (
+          request.resource.data.get('username', null)
+            == resource.data.get('username', null)
+          || (
+            (!('username' in resource.data)
+              || resource.data.username == 'ManYaw-User')
+            && request.resource.data.username is string
+            && request.resource.data.username.size() >= 4
+            && request.resource.data.username.size() <= 24
+            && request.resource.data.username != 'ManYaw-User'
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /devices/{deviceId} {
+      allow read: if true;
+
+      allow create: if
+        request.resource.data.deviceId == deviceId
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 4
+        && request.resource.data.username.size() <= 24
+        && request.resource.data.username != 'ManYaw-User'
+        && request.resource.data.get('banned', false) == false
+        && (
+          !('accountUid' in request.resource.data)
+          || (
+            signedIn()
+            && request.resource.data.accountUid == request.auth.uid
+            // Akun harus menunjuk device ini (getAfter: migrasi
+            // accounts + devices dalam satu transaksi client).
+            && getAfter(
+              /databases/$(database)/documents/accounts/$(request.auth.uid)
+            ).data.deviceId == deviceId
+          )
+        );
+
+      allow update: if
+        request.resource.data.deviceId == resource.data.deviceId
+        && request.resource.data.get('banned', false)
+          == resource.data.get('banned', false)
+        && (
+          // (a) Pemilik menandai device lamanya tidak aktif saat
+          // akun pindah/reinstall: hanya field penanda yang berubah.
+          (
+            signedIn()
+            && resource.data.get('accountUid', null) == request.auth.uid
+            && request.resource.data.get('accountUid', null)
+              == resource.data.accountUid
+            && request.resource.data.get('username', null)
+              == resource.data.get('username', null)
+            && request.resource.data.get('active', true) == false
+            && request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasOnly(['active', 'replacedBy', 'replacedAt'])
+          )
+          // (b) Update biasa / ikat akun / ambil alih device bekas
+          // akun yang sudah pindah atau dihapus Admin.
+          || (
+            (
+              request.resource.data.get('username', null)
+                == resource.data.get('username', null)
+              || (
+                (!('username' in resource.data)
+                  || resource.data.username == 'ManYaw-User')
+                && request.resource.data.username is string
+                && request.resource.data.username.size() >= 4
+                && request.resource.data.username.size() <= 24
+                && request.resource.data.username != 'ManYaw-User'
+              )
+              // Takeover: username mengikuti akun baru.
+              || (
+                signedIn()
+                && request.resource.data.get('accountUid', null)
+                  == request.auth.uid
+                && resource.data.get('accountUid', null) != null
+                && resource.data.accountUid != request.auth.uid
+                && request.resource.data.username is string
+                && request.resource.data.username.size() >= 4
+                && request.resource.data.username.size() <= 24
+                && request.resource.data.username != 'ManYaw-User'
+              )
+            )
+            && (
+              // Belum ada akun terikat.
+              (
+                resource.data.get('accountUid', null) == null
+                && (
+                  request.resource.data.get('accountUid', null) == null
+                  || (
+                    signedIn()
+                    && request.resource.data.accountUid
+                      == request.auth.uid
+                    && getAfter(
+                      /databases/$(database)/documents/accounts/$(request.auth.uid)
+                    ).data.deviceId == deviceId
+                  )
+                )
+              )
+              // Pemilik akun yang accounts-nya menunjuk device ini.
+              || (
+                signedIn()
+                && resource.data.get('accountUid', null)
+                  == request.auth.uid
+                && request.resource.data.get('accountUid', null)
+                  == resource.data.accountUid
+                && request.resource.data.get('accountEmail', null)
+                  == resource.data.get('accountEmail', null)
+                && getAfter(
+                  /databases/$(database)/documents/accounts/$(request.auth.uid)
+                ).data.deviceId == deviceId
+              )
+              // Takeover: akun lama sudah tidak menunjuk device
+              // ini (pindah device) atau accounts-nya sudah dihapus.
+              || (
+                signedIn()
+                && resource.data.get('accountUid', null) != null
+                && resource.data.accountUid != request.auth.uid
+                && request.resource.data.get('accountUid', null)
+                  == request.auth.uid
+                && getAfter(
+                  /databases/$(database)/documents/accounts/$(request.auth.uid)
+                ).data.deviceId == deviceId
+                && (
+                  !exists(
+                    /databases/$(database)/documents/accounts/$(resource.data.accountUid)
+                  )
+                  || get(
+                    /databases/$(database)/documents/accounts/$(resource.data.accountUid)
+                  ).data.get('deviceId', null) != deviceId
+                )
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /public_chat_messages/{messageId} {
+      allow read: if true;
+
+      allow create: if
+        signedIn()
+        && request.resource.data.keys().hasAll([
+          'username',
+          'deviceId',
+          'text',
+          'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'username',
+          'deviceId',
+          'text',
+          'createdAt'
+        ])
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 4
+        && request.resource.data.username.size() <= 24
+        && request.resource.data.deviceId is string
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 1
+        && request.resource.data.text.size() <= 500
+        && request.resource.data.createdAt is int
+        && registeredDevice(
+          request.resource.data.deviceId,
+          request.resource.data.username
+        );
+
+      allow update, delete: if false;
+    }
+
+    match /config/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /notifications/{notifId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
