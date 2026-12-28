@@ -928,15 +928,399 @@ object FirebaseAdmin {
         }.getOrDefault(emptyList())
     }
 
+    suspend fun clearAllClientCaches(): String = withContext(Dispatchers.IO) {
+        lastError = ""
+        val token = accessToken() ?: return@withContext lastError.ifBlank {
+            "Kredensial Admin belum benar."
+        }
+        var chatDeleted = 0
+        var accountLibrariesCleared = 0
+        var deviceHistoriesCleared = 0
+        var failures = 0
+
+        try {
+            var chatPageToken = ""
+            do {
+                val url = buildString {
+                    append("https://firestore.googleapis.com/v1/projects/")
+                    append(AdminConfig.PROJECT_ID)
+                    append("/databases/(default)/documents/public_chat_messages?pageSize=300")
+                    if (chatPageToken.isNotBlank()) {
+                        append("&pageToken=")
+                        append(java.net.URLEncoder.encode(chatPageToken, "UTF-8"))
+                    }
+                }
+                val page = client.newCall(
+                    Request.Builder().url(url)
+                        .header("Authorization", "Bearer $token").build()
+                ).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (response.code == 404) null
+                    else if (!response.isSuccessful) {
+                        throw IllegalStateException("Muat Chat Public gagal (HTTP ${response.code}).")
+                    } else JsonParser.parseString(body).asJsonObject
+                } ?: break
+                val docs = page.getAsJsonArray("documents")
+                val names = docs?.mapNotNull {
+                    it.asJsonObject.get("name")?.asString?.takeIf(String::isNotBlank)
+                }.orEmpty()
+                names.chunked(400).forEach { chunk ->
+                    val writes = com.google.gson.JsonArray()
+                    chunk.forEach { name ->
+                        writes.add(JsonObject().apply { addProperty("delete", name) })
+                    }
+                    val payload = JsonObject().apply { add("writes", writes) }
+                    val request = Request.Builder()
+                        .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents:batchWrite")
+                        .header("Authorization", "Bearer $token")
+                        .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    client.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) chatDeleted += chunk.size
+                        else failures += chunk.size
+                    }
+                }
+                chatPageToken = page.get("nextPageToken")
+                    ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            } while (chatPageToken.isNotBlank())
+
+            for (collection in listOf("accounts", "devices")) {
+                var pageToken = ""
+                do {
+                    val url = buildString {
+                        append("https://firestore.googleapis.com/v1/projects/")
+                        append(AdminConfig.PROJECT_ID)
+                        append("/databases/(default)/documents/")
+                        append(collection)
+                        append("?pageSize=300")
+                        if (pageToken.isNotBlank()) {
+                            append("&pageToken=")
+                            append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                        }
+                    }
+                    val page = client.newCall(
+                        Request.Builder().url(url)
+                            .header("Authorization", "Bearer $token").build()
+                    ).execute().use { response ->
+                        val body = response.body?.string().orEmpty()
+                        if (response.code == 404) null
+                        else if (!response.isSuccessful) {
+                            throw IllegalStateException("Muat $collection gagal (HTTP ${response.code}).")
+                        } else JsonParser.parseString(body).asJsonObject
+                    } ?: break
+                    page.getAsJsonArray("documents")?.forEach { raw ->
+                        val name = raw.asJsonObject.get("name")?.asString.orEmpty()
+                        val id = name.substringAfterLast("/")
+                        if (id.isBlank()) return@forEach
+                        val mask = if (collection == "accounts") {
+                            "updateMask.fieldPaths=library"
+                        } else {
+                            listOf(
+                                "history", "readingHistory", "watchHistory",
+                                "watchingHistory", "latestRecent", "recentTitle",
+                                "lastTitle", "recent",
+                            ).joinToString("&") { "updateMask.fieldPaths=$it" }
+                        }
+                        val payload = JsonObject().apply { add("fields", JsonObject()) }
+                        val request = Request.Builder()
+                            .url(
+                                "https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents/$collection/${java.net.URLEncoder.encode(id, "UTF-8")}?$mask"
+                            )
+                            .header("Authorization", "Bearer $token")
+                            .patch(payload.toString().toRequestBody("application/json".toMediaType()))
+                            .build()
+                        client.newCall(request).execute().use { response ->
+                            if (response.isSuccessful) {
+                                if (collection == "accounts") accountLibrariesCleared++
+                                else deviceHistoriesCleared++
+                            } else failures++
+                        }
+                    }
+                    pageToken = page.get("nextPageToken")
+                        ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                } while (pageToken.isNotBlank())
+            }
+
+            val signalSent = requestClientCacheClear()
+            if (!signalSent) failures++
+            "Cache client dibersihkan: $chatDeleted pesan Chat Public, " +
+                "$accountLibrariesCleared library akun, dan $deviceHistoriesCleared riwayat device. " +
+                "Sinyal ke client: ${if (signalSent) "terkirim" else "gagal"}; kegagalan: $failures. " +
+                "Username akun di server tetap dipertahankan."
+        } catch (error: Throwable) {
+            lastError = error.message ?: "Pembersihan cache gagal."
+            "Pembersihan cache berhenti sebagian: $lastError"
+        }
+    }
+
+    data class BulkDeleteResult(
+        val authDeleted: Int,
+        val firestoreDeleted: Int,
+        val failed: Int,
+        val message: String,
+    )
+
     /**
-     * Owner Badge hanya dapat dikelola dari Admin Dashboard.
-     * Setiap perubahan dicatat ke admin_audit_logs.
+     * Menerbitkan sinyal versi agar client dapat menghapus cache lokal
+     * ketika kembali online. Client harus mengimplementasikan listener
+     * cacheClearVersion untuk menjalankan penghapusan lokal.
+     */
+    suspend fun requestClientCacheClear(): Boolean = withContext(Dispatchers.IO) {
+        val token = accessToken() ?: return@withContext false
+        runCatching {
+            val base = "https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents/config/app"
+            val get = Request.Builder()
+                .url(base)
+                .header("Authorization", "Bearer $token")
+                .build()
+            val current = client.newCall(get).execute().use { response ->
+                if (response.code == 404) 0L
+                else if (!response.isSuccessful) {
+                    lastError = "Baca konfigurasi cache gagal (HTTP ${response.code})."
+                    return@withContext false
+                } else {
+                    val fields = JsonParser.parseString(response.body?.string().orEmpty())
+                        .asJsonObject.getAsJsonObject("fields")
+                    fields?.getAsJsonObject("cacheClearVersion")
+                        ?.get("integerValue")?.asString?.toLongOrNull() ?: 0L
+                }
+            }
+            val payload = JsonObject().apply {
+                add("fields", JsonObject().apply {
+                    add("cacheClearVersion", JsonObject().apply {
+                        addProperty("integerValue", (current + 1).toString())
+                    })
+                    add("cacheClearScope", JsonObject().apply {
+                        addProperty("stringValue", "all")
+                    })
+                    add("cacheClearAt", JsonObject().apply {
+                        addProperty("integerValue", System.currentTimeMillis().toString())
+                    })
+                })
+            }
+            val patch = Request.Builder()
+                .url(base + "?updateMask.fieldPaths=cacheClearVersion" +
+                    "&updateMask.fieldPaths=cacheClearScope" +
+                    "&updateMask.fieldPaths=cacheClearAt")
+                .header("Authorization", "Bearer $token")
+                .patch(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(patch).execute().use { response ->
+                if (!response.isSuccessful) {
+                    lastError = "Perintah bersihkan cache gagal (HTTP ${response.code})."
+                }
+                response.isSuccessful
+            }
+        }.getOrElse {
+            lastError = "Perintah bersihkan cache gagal: ${it.message ?: "kesalahan jaringan"}"
+            false
+        }
+    }
+
+    /**
+     * Hapus semua data pengguna, kecuali akun yang memiliki Owner Badge.
+     * Konfigurasi aplikasi dan notifikasi tidak disentuh. Chat publik
+     * dibersihkan seluruhnya. Auth memakai batchDelete, Firestore memakai
+     * batchWrite dengan paginasi agar tidak berhenti pada 200 dokumen.
+     */
+    suspend fun deleteAllUserData(): BulkDeleteResult = withContext(Dispatchers.IO) {
+        lastError = ""
+        val token = accessToken() ?: return@withContext BulkDeleteResult(
+            0, 0, 1, lastError.ifBlank { "Kredensial Admin belum benar." }
+        )
+        var authDeleted = 0
+        var firestoreDeleted = 0
+        var failed = 0
+
+        try {
+            val knownDevices = listDevices()
+            val protectedOwnerUids = listPublicProfiles()
+                .filter { it.bool("ownerBadge") }
+                .map { it.get("uid")?.asString.orEmpty() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            val protectedDeviceIds = knownDevices
+                .filter { it.get("accountUid")?.asString.orEmpty() in protectedOwnerUids }
+                .map { it.get("deviceId")?.asString.orEmpty() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            val protectedOwnerEmails = knownDevices
+                .filter { it.get("accountUid")?.asString.orEmpty() in protectedOwnerUids }
+                .map { it.get("accountEmail")?.asString.orEmpty().lowercase() }
+                .filter { it.isNotBlank() }
+                .toSet()
+
+            // Terbitkan sinyal sebelum Auth dan dokumen akun dihapus.
+            if (!requestClientCacheClear()) failed++
+
+            val authIds = mutableListOf<String>()
+            var authPageToken = ""
+            do {
+                val url = buildString {
+                    append("https://identitytoolkit.googleapis.com/v1/projects/")
+                    append(AdminConfig.PROJECT_ID)
+                    append("/accounts:batchGet?maxResults=1000")
+                    if (authPageToken.isNotBlank()) {
+                        append("&nextPageToken=")
+                        append(java.net.URLEncoder.encode(authPageToken, "UTF-8"))
+                    }
+                }
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $token")
+                    .build()
+                val page = client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("Daftar Firebase Auth gagal (HTTP ${response.code}): $body")
+                    }
+                    JsonParser.parseString(body).asJsonObject
+                }
+                page.getAsJsonArray("users")?.forEach { raw ->
+                    val uid = raw.asJsonObject.get("localId")?.asString.orEmpty()
+                    if (uid.isNotBlank() && uid !in protectedOwnerUids) authIds += uid
+                }
+                authPageToken = page.get("nextPageToken")
+                    ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            } while (authPageToken.isNotBlank())
+
+            authIds.chunked(1000).forEach { batch ->
+                val payload = JsonObject().apply {
+                    val ids = com.google.gson.JsonArray()
+                    batch.forEach { ids.add(it) }
+                    add("localIds", ids)
+                    addProperty("force", true)
+                }
+                val request = Request.Builder()
+                    .url("https://identitytoolkit.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/accounts:batchDelete")
+                    .header("Authorization", "Bearer $token")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        val errors = runCatching {
+                            JsonParser.parseString(body).asJsonObject
+                                .getAsJsonArray("errors")?.size() ?: 0
+                        }.getOrDefault(0)
+                        authDeleted += (batch.size - errors).coerceAtLeast(0)
+                        failed += errors
+                    } else {
+                        failed += batch.size
+                        lastError = "Hapus Firebase Auth gagal (HTTP ${response.code})."
+                    }
+                }
+            }
+
+            val collections = listOf(
+                "accounts", "devices", "public_profiles",
+                "public_chat_messages", "email_registry",
+            )
+            for (collection in collections) {
+                var pageToken = ""
+                do {
+                    val url = buildString {
+                        append("https://firestore.googleapis.com/v1/projects/")
+                        append(AdminConfig.PROJECT_ID)
+                        append("/databases/(default)/documents/")
+                        append(collection)
+                        append("?pageSize=300")
+                        if (pageToken.isNotBlank()) {
+                            append("&pageToken=")
+                            append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                        }
+                    }
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("Authorization", "Bearer $token")
+                        .build()
+                    val page = client.newCall(request).execute().use { response ->
+                        val body = response.body?.string().orEmpty()
+                        when {
+                            response.code == 404 -> null
+                            !response.isSuccessful -> throw IllegalStateException(
+                                "Muat koleksi $collection gagal (HTTP ${response.code})."
+                            )
+                            else -> JsonParser.parseString(body).asJsonObject
+                        }
+                    } ?: break
+
+                    val docs = page.getAsJsonArray("documents")
+                    val names = docs?.mapNotNull { raw ->
+                        val doc = raw.asJsonObject
+                        val name = doc.get("name")?.asString.orEmpty()
+                        val id = name.substringAfterLast("/")
+                        val fields = doc.getAsJsonObject("fields")
+                        val linkedUid = fields.firstScalar("accountUid", "uid", "ownerUid")
+                        val keepOwner = when (collection) {
+                            "accounts", "public_profiles" -> id in protectedOwnerUids
+                            "devices" -> id in protectedDeviceIds || linkedUid in protectedOwnerUids
+                            "email_registry" -> linkedUid in protectedOwnerUids ||
+                                id.lowercase() in protectedOwnerEmails
+                            else -> false
+                        }
+                        name.takeIf { it.isNotBlank() && !keepOwner }
+                    }.orEmpty()
+
+                    names.chunked(400).forEach { chunk ->
+                        val writes = com.google.gson.JsonArray()
+                        chunk.forEach { name ->
+                            writes.add(JsonObject().apply { addProperty("delete", name) })
+                        }
+                        val payload = JsonObject().apply { add("writes", writes) }
+                        val batchRequest = Request.Builder()
+                            .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents:batchWrite")
+                            .header("Authorization", "Bearer $token")
+                            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                            .build()
+                        client.newCall(batchRequest).execute().use { response ->
+                            val body = response.body?.string().orEmpty()
+                            if (response.isSuccessful) {
+                                val statuses = runCatching {
+                                    JsonParser.parseString(body).asJsonObject
+                                        .getAsJsonArray("status")
+                                }.getOrNull()
+                                if (statuses == null) {
+                                    firestoreDeleted += chunk.size
+                                } else {
+                                    val successes = statuses.count { status ->
+                                        status.asJsonObject.get("code")?.asInt == 0
+                                    }
+                                    firestoreDeleted += successes
+                                    failed += (chunk.size - successes).coerceAtLeast(0)
+                                }
+                            } else {
+                                failed += chunk.size
+                                lastError = "Hapus koleksi $collection gagal (HTTP ${response.code})."
+                            }
+                        }
+                    }
+                    pageToken = page.get("nextPageToken")
+                        ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                } while (pageToken.isNotBlank())
+            }
+
+            val message = "Selesai: $authDeleted akun Auth dan $firestoreDeleted dokumen Firestore dihapus. " +
+                "$failed kegagalan. Akun Owner, config/app, dan notifications dipertahankan."
+            BulkDeleteResult(authDeleted, firestoreDeleted, failed, message)
+        } catch (error: Throwable) {
+            lastError = error.message ?: "Pembersihan massal gagal."
+            BulkDeleteResult(
+                authDeleted, firestoreDeleted, failed + 1,
+                "Proses berhenti sebagian: $lastError. Data yang sudah terhapus tidak otomatis dipulihkan."
+            )
+        }
+    }
+
+    /**
+     * Owner Badge hanya dikelola dari dashboard. Tidak ada audit/history
+     * pemberian atau pencabutan badge yang dibuat oleh fungsi ini.
      */
     suspend fun setOwnerBadge(
         uid: String,
         enabled: Boolean,
-        actorEmail: String,
     ): Boolean = withContext(Dispatchers.IO) {
+        lastError = ""
         if (uid.isBlank()) {
             lastError = "Firebase User ID kosong."
             return@withContext false
@@ -954,7 +1338,7 @@ object FirebaseAdmin {
                 .url(
                     "https://firestore.googleapis.com/v1/projects/" +
                         "${AdminConfig.PROJECT_ID}/databases/(default)" +
-                        "/documents/public_profiles/$uid" +
+                        "/documents/public_profiles/${java.net.URLEncoder.encode(uid, "UTF-8")}" +
                         "?updateMask.fieldPaths=ownerBadge"
                 )
                 .header("Authorization", "Bearer $token")
@@ -969,76 +1353,65 @@ object FirebaseAdmin {
                 }
                 response.isSuccessful
             }
-            if (!updated) return@runCatching false
-
-            val audit = JsonObject().apply {
-                add("fields", JsonObject().apply {
-                    add("uid", JsonObject().apply { addProperty("stringValue", uid) })
-                    add("action", JsonObject().apply {
-                        addProperty("stringValue", if (enabled) "owner_badge_granted" else "owner_badge_revoked")
-                    })
-                    add("actorEmail", JsonObject().apply {
-                        addProperty("stringValue", actorEmail)
-                    })
-                    add("createdAt", JsonObject().apply {
-                        addProperty("integerValue", System.currentTimeMillis().toString())
-                    })
-                })
-            }
-            val auditReq = Request.Builder()
-                .url(
-                    "https://firestore.googleapis.com/v1/projects/" +
-                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
-                        "/documents/admin_audit_logs?documentId=${java.util.UUID.randomUUID()}"
-                )
-                .header("Authorization", "Bearer $token")
-                .post(
-                    audit.toString()
-                        .toRequestBody("application/json".toMediaType())
-                )
-                .build()
-            client.newCall(auditReq).execute().use { response ->
-                if (!response.isSuccessful) {
-                    lastError = "Badge berubah, tetapi audit log gagal disimpan (HTTP ${response.code})."
-                }
-            }
-            true
+            if (updated) clearOwnerBadgeHistory(token)
+            updated
         }.getOrElse {
             lastError = "Perubahan Owner Badge gagal: ${it.message ?: "kesalahan jaringan"}"
             false
         }
     }
 
-
-    /** Riwayat pemberian/pencabutan Owner Badge untuk audit Admin. */
-    suspend fun listOwnerBadgeAudit(): List<JsonObject> = withContext(Dispatchers.IO) {
-        val token = accessToken() ?: return@withContext emptyList()
-        runCatching {
-            val req = Request.Builder()
-                .url(
-                    "https://firestore.googleapis.com/v1/projects/" +
-                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
-                        "/documents/admin_audit_logs?pageSize=50"
-                )
+    private fun clearOwnerBadgeHistory(token: String) {
+        var pageToken = ""
+        do {
+            val url = buildString {
+                append("https://firestore.googleapis.com/v1/projects/")
+                append(AdminConfig.PROJECT_ID)
+                append("/databases/(default)/documents/admin_audit_logs?pageSize=300")
+                if (pageToken.isNotBlank()) {
+                    append("&pageToken=")
+                    append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                }
+            }
+            val request = Request.Builder()
+                .url(url)
                 .header("Authorization", "Bearer $token")
                 .build()
-            client.newCall(req).execute().use { response ->
+            val page = client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) return@use emptyList()
-                val docs = JsonParser.parseString(body).asJsonObject
-                    .getAsJsonArray("documents") ?: return@use emptyList()
-                docs.map { raw ->
-                    val doc = raw.asJsonObject
-                    val fields = doc.getAsJsonObject("fields")
-                    JsonObject().apply {
-                        addProperty("uid", fields.scalar("uid"))
-                        addProperty("action", fields.scalar("action"))
-                        addProperty("actorEmail", fields.scalar("actorEmail"))
-                        addProperty("createdAt", fields.scalar("createdAt").toLongOrNull() ?: 0L)
-                    }
-                }.sortedByDescending { it.get("createdAt")?.asLong ?: 0L }
+                if (!response.isSuccessful) {
+                    lastError = "Membersihkan histori badge lama gagal (HTTP ${response.code})."
+                    return
+                }
+                JsonParser.parseString(body).asJsonObject
             }
-        }.getOrDefault(emptyList())
+            val names = page.getAsJsonArray("documents")?.mapNotNull { raw ->
+                val doc = raw.asJsonObject
+                val action = doc.getAsJsonObject("fields").scalar("action")
+                doc.get("name")?.asString
+                    ?.takeIf { action.startsWith("owner_badge_") }
+            }.orEmpty()
+            if (names.isNotEmpty()) {
+                val writes = com.google.gson.JsonArray()
+                names.forEach { name ->
+                    writes.add(JsonObject().apply { addProperty("delete", name) })
+                }
+                val payload = JsonObject().apply { add("writes", writes) }
+                val delete = Request.Builder()
+                    .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents:batchWrite")
+                    .header("Authorization", "Bearer $token")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                client.newCall(delete).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        lastError = "Menghapus histori badge lama gagal (HTTP ${response.code})."
+                        return
+                    }
+                }
+            }
+            pageToken = page.get("nextPageToken")
+                ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+        } while (pageToken.isNotBlank())
     }
 
 }

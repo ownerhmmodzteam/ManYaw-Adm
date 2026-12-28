@@ -1,9 +1,9 @@
-# ManYaw Admin Dashboard 4.0
+# ManYaw Admin Dashboard 4.1
 
 Aplikasi Android internal untuk administrasi layanan ManYaw 4.0.
 
 - Package: `app.manyaw.admin`
-- Version: `4.0` (versionCode `4`)
+- Version: `4.1` (versionCode `5`)
 - Min SDK: 23 (Android 6.0)
 - Compile/Target SDK: 35
 - Kotlin, Jetpack Compose, Material 3
@@ -15,7 +15,7 @@ Aplikasi Android internal untuk administrasi layanan ManYaw 4.0.
 - Device Manager: pencarian, detail akun/device, username, ban/unban, dan penghapusan data.
 - Pengelolaan konfigurasi aplikasi dan notifikasi.
 - User Profile listing.
-- Owner Badge Management: grant/revoke untuk UID pengguna dan audit log.
+- Owner Badge Management: grant/revoke berdasarkan email tanpa histori badge.\n- Bulk cleanup: hapus data Firebase Auth dan dokumen pengguna, dengan akun Owner dikecualikan.\n- Client cache invalidation: kirim sinyal pembersihan cache melalui `config/app`; aplikasi client harus mendukung `cacheClearVersion`.
 
 ## Keamanan
 

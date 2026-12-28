@@ -183,8 +183,11 @@ private fun formatLastSeenShort(millis: Long): String {
 private fun AdminApp() {
     var devices by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
     var profiles by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
-    var ownerAudit by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
     var ownerSearch by remember { mutableStateOf("") }
+    var showDeleteAllDialog by remember { mutableStateOf(false) }
+    var showCacheClearDialog by remember { mutableStateOf(false) }
+    var deleteAllPhrase by remember { mutableStateOf("") }
+    var bulkBusy by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<JsonObject?>(null) }
     var search by remember { mutableStateOf("") }
     val context = LocalContext.current
@@ -225,7 +228,6 @@ private fun AdminApp() {
             status = "Memuat dari Firebase..."
             devices = FirebaseAdmin.listDevices()
             profiles = FirebaseAdmin.listPublicProfiles()
-            ownerAudit = FirebaseAdmin.listOwnerBadgeAudit()
             val cfg = FirebaseAdmin.getAppConfig()
             cfgUpdated = cfg.updated
             cfgClosed = cfg.closed
@@ -496,60 +498,58 @@ private fun AdminApp() {
                             }
 
                             SectionCard("Owner Badge") {
-                                OutlinedButton(
-                                    onClick = {
-                                        scope.launch {
-                                            status = "Memigrasikan profil lama ke Firebase UID..."
-                                            val count = FirebaseAdmin.migrateLegacyPublicProfiles()
-                                            status = if (count >= 0) {
-                                                profiles = FirebaseAdmin.listPublicProfiles()
-                                                ownerAudit = FirebaseAdmin.listOwnerBadgeAudit()
-                                                "Migrasi selesai: $count profil dipulihkan; histori pesan lama disatukan berdasarkan Auth UID." +
-                                                    if (FirebaseAdmin.lastError.isNotBlank()) " Perhatian: ${FirebaseAdmin.lastError}" else ""
-                                            } else {
-                                                FirebaseAdmin.lastError.ifBlank { "Migrasi profil lama gagal." }
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("Pulihkan Profil Lama ke Auth UID")
-                                }
                                 Text(
-                                    "Gunakan setelah update client untuk memindahkan profil lama yang masih memakai Device ID. Owner Badge, badge gratis, avatar, bio, background, dan identitas pesan lama dipertahankan.",
-                                    color = TextFaint,
-                                    fontSize = 11.sp,
-                                )
-                                val query = ownerSearch.trim().lowercase()
-                                val ownerMatches = if (query.isBlank()) {
-                                    profiles.filter { it.bool("ownerBadge") }
-                                } else {
-                                    profiles.filter {
-                                        it.str("username").lowercase().contains(query) ||
-                                            it.str("uid").lowercase().contains(query)
-                                    }
-                                }
-                                Text(
-                                    "${profiles.count { it.bool("ownerBadge") }} pemegang Owner Badge. " +
-                                        "Cari berdasarkan username atau Firebase User ID.",
+                                    "Cari akun berdasarkan email yang terdaftar, lalu berikan atau cabut Owner Badge. Perubahan tidak membuat riwayat badge.",
                                     color = TextFaint, fontSize = 12.sp,
                                 )
                                 AdminField(
                                     value = ownerSearch,
                                     onValueChange = { ownerSearch = it },
-                                    label = "Cari username / Firebase User ID",
+                                    label = "Cari email / username / Firebase UID",
                                     singleLine = true,
+                                )
+                                val profileByUid = profiles.associateBy { it.str("uid") }
+                                val ownerTargets = devices
+                                    .filter { it.str("accountUid").isNotBlank() }
+                                    .distinctBy { it.str("accountUid") }
+                                    .map { device ->
+                                        val uid = device.str("accountUid")
+                                        val profile = profileByUid[uid]
+                                        JsonObject().apply {
+                                            addProperty("uid", uid)
+                                            addProperty("email", device.str("accountEmail"))
+                                            addProperty(
+                                                "username",
+                                                profile?.str("username")
+                                                    ?.ifBlank { device.str("username") }
+                                                    ?: device.str("username"),
+                                            )
+                                            addProperty(
+                                                "ownerBadge",
+                                                profile?.bool("ownerBadge") ?: false,
+                                            )
+                                        }
+                                    }
+                                val query = ownerSearch.trim().lowercase()
+                                val ownerMatches = ownerTargets.filter { target ->
+                                    query.isBlank() ||
+                                        target.str("email").lowercase().contains(query) ||
+                                        target.str("username").lowercase().contains(query) ||
+                                        target.str("uid").lowercase().contains(query)
+                                }
+                                Text(
+                                    "${ownerTargets.count { it.bool("ownerBadge") }} pemegang Owner Badge dari ${ownerTargets.size} akun terhubung.",
+                                    color = TextFaint, fontSize = 12.sp,
                                 )
                                 if (ownerMatches.isEmpty()) {
                                     Text(
-                                        if (query.isBlank()) "Belum ada pemegang Owner Badge."
-                                        else "Profil tidak ditemukan. User perlu menyimpan Public Profile dari Client.",
+                                        "Akun tidak ditemukan. Pastikan akun sudah terhubung ke Firebase Auth dan Device.",
                                         color = TextFaint, fontSize = 12.sp,
                                     )
                                 }
-                                ownerMatches.take(8).forEach { profile ->
-                                    val targetUid = profile.str("uid")
-                                    val hasOwner = profile.bool("ownerBadge")
+                                ownerMatches.take(20).forEach { target ->
+                                    val targetUid = target.str("uid")
+                                    val hasOwner = target.bool("ownerBadge")
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -557,13 +557,13 @@ private fun AdminApp() {
                                     ) {
                                         Column(Modifier.weight(1f)) {
                                             Text(
-                                                profile.str("username").ifBlank { "ManYaw User" },
+                                                target.str("email").ifBlank { "Email tidak tersedia" },
                                                 color = TextMain,
                                                 fontWeight = FontWeight.SemiBold,
-                                                fontSize = 13.sp,
+                                                fontSize = 12.sp,
                                             )
                                             Text(
-                                                targetUid,
+                                                target.str("username") + " · " + targetUid,
                                                 color = TextFaint,
                                                 fontSize = 10.sp,
                                                 maxLines = 1,
@@ -573,19 +573,16 @@ private fun AdminApp() {
                                         OutlinedButton(
                                             onClick = {
                                                 scope.launch {
-                                                    status = if (FirebaseAdmin.setOwnerBadge(
-                                                            targetUid, !hasOwner, clientEmail,
-                                                        )
-                                                    ) {
-                                                        if (hasOwner) "Owner Badge dicabut."
-                                                        else "Owner Badge diberikan."
+                                                    status = if (FirebaseAdmin.setOwnerBadge(targetUid, !hasOwner)) {
+                                                        profiles = FirebaseAdmin.listPublicProfiles()
+                                                        devices = FirebaseAdmin.listDevices()
+                                                        if (hasOwner) "Owner Badge dicabut untuk ${target.str("email")}."
+                                                        else "Owner Badge diberikan untuk ${target.str("email")}."
                                                     } else {
                                                         FirebaseAdmin.lastError.ifBlank {
                                                             "Gagal mengubah Owner Badge."
                                                         }
                                                     }
-                                                    profiles = FirebaseAdmin.listPublicProfiles()
-                                                    ownerAudit = FirebaseAdmin.listOwnerBadgeAudit()
                                                 }
                                             },
                                             enabled = targetUid.isNotBlank(),
@@ -594,24 +591,37 @@ private fun AdminApp() {
                                         }
                                     }
                                 }
-                                if (ownerAudit.isNotEmpty()) {
-                                    Text(
-                                        "Audit terbaru",
-                                        color = TextMain,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp,
-                                    )
-                                    ownerAudit.take(5).forEach { log ->
-                                        Text(
-                                            (if (log.str("action") == "owner_badge_granted") "Diberikan" else "Dicabut") +
-                                                " · ${log.str("uid")} · ${log.str("actorEmail")}",
-                                            color = TextFaint,
-                                            fontSize = 10.sp,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
+                            }
+
+                            SectionCard("Pembersihan Data") {
+                                Text(
+                                    "Hapus data akun pengguna secara massal. Akun yang memiliki Owner Badge tetap dipertahankan agar akses Owner tidak ikut terhapus.",
+                                    color = TextFaint, fontSize = 12.sp,
+                                )
+                                Button(
+                                    onClick = { showDeleteAllDialog = true },
+                                    enabled = !bulkBusy,
+                                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Red),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text(if (bulkBusy) "Sedang menghapus..." else "Hapus Semua Data Pengguna")
                                 }
+                                Text(
+                                    "Mencakup Firebase Auth, accounts, devices, public_profiles, email_registry, dan seluruh pesan Chat Public. Konfigurasi aplikasi serta notifikasi tidak dihapus.",
+                                    color = TextFaint, fontSize = 11.sp,
+                                )
+                                OutlinedButton(
+                                    onClick = { showCacheClearDialog = true },
+                                    enabled = !bulkBusy,
+                                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                                ) {
+                                    Text("Bersihkan Cache Semua Client")
+                                }
+                                Text(
+                                    "Membersihkan data cache di Firestore dan mengirim cacheClearVersion=all ke semua client. Client perlu versi yang mendukung sinyal ini.",
+                                    color = TextFaint, fontSize = 11.sp,
+                                )
                             }
 
                             Column(
@@ -667,6 +677,88 @@ private fun AdminApp() {
                 }
             }
         }
+    }
+
+    if (showDeleteAllDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!bulkBusy) {
+                    showDeleteAllDialog = false
+                    deleteAllPhrase = ""
+                }
+            },
+            title = { Text("Hapus seluruh data pengguna?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Tindakan ini menghapus akun Firebase Auth dan seluruh dokumen pengguna, termasuk riwayat Chat Public. Akun Owner Badge, konfigurasi aplikasi, dan notifikasi dipertahankan. Penghapusan tidak dapat dibatalkan.",
+                        color = TextSoft,
+                    )
+                    AdminField(
+                        value = deleteAllPhrase,
+                        onValueChange = { deleteAllPhrase = it },
+                        label = "Ketik HAPUS SEMUA untuk konfirmasi",
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !bulkBusy && deleteAllPhrase.trim() == "HAPUS SEMUA",
+                    onClick = {
+                        bulkBusy = true
+                        showDeleteAllDialog = false
+                        scope.launch {
+                            status = "Menghapus seluruh data pengguna..."
+                            val result = FirebaseAdmin.deleteAllUserData()
+                            devices = FirebaseAdmin.listDevices()
+                            profiles = FirebaseAdmin.listPublicProfiles()
+                            bulkBusy = false
+                            deleteAllPhrase = ""
+                            status = result.message
+                        }
+                    },
+                ) { Text("Hapus Permanen", color = Red) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !bulkBusy,
+                    onClick = {
+                        showDeleteAllDialog = false
+                        deleteAllPhrase = ""
+                    },
+                ) { Text("Batal") }
+            },
+        )
+    }
+
+    if (showCacheClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showCacheClearDialog = false },
+            title = { Text("Bersihkan cache semua client?") },
+            text = {
+                Text(
+                    "Tindakan ini menghapus riwayat Chat Public, library riwayat/favorit cloud, dan history device. Semua client yang mendukung cacheClearVersion juga akan menghapus cache lokal seperti username tersimpan, Room, favorit, watch history, serta cache gambar ketika kembali online. Username akun di server tetap dipertahankan.",
+                    color = TextSoft,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showCacheClearDialog = false
+                        scope.launch {
+                            status = "Menghapus cache server dan mengirim perintah ke client..."
+                            status = FirebaseAdmin.clearAllClientCaches()
+                        }
+                    },
+                ) { Text("Kirim Perintah") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCacheClearDialog = false }) {
+                    Text("Batal")
+                }
+            },
+        )
     }
 
     selected?.let { device ->
