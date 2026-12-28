@@ -1062,7 +1062,7 @@ object FirebaseAdmin {
             authIds.chunked(1000).forEach { batch ->
                 val payload = JsonObject().apply {
                     val ids = com.google.gson.JsonArray()
-                    batch.forEach(ids::add)
+                    batch.forEach { ids.add(it) }
                     add("localIds", ids)
                     addProperty("force", true)
                 }
@@ -1222,16 +1222,71 @@ object FirebaseAdmin {
                         .toRequestBody("application/json".toMediaType())
                 )
                 .build()
-            client.newCall(req).execute().use { response ->
+            val updated = client.newCall(req).execute().use { response ->
                 if (!response.isSuccessful) {
                     lastError = "Perubahan Owner Badge gagal (HTTP ${response.code})."
                 }
                 response.isSuccessful
             }
+            if (updated) clearOwnerBadgeHistory(token)
+            updated
         }.getOrElse {
             lastError = "Perubahan Owner Badge gagal: ${it.message ?: "kesalahan jaringan"}"
             false
         }
+    }
+
+    private fun clearOwnerBadgeHistory(token: String) {
+        var pageToken = ""
+        do {
+            val url = buildString {
+                append("https://firestore.googleapis.com/v1/projects/")
+                append(AdminConfig.PROJECT_ID)
+                append("/databases/(default)/documents/admin_audit_logs?pageSize=300")
+                if (pageToken.isNotBlank()) {
+                    append("&pageToken=")
+                    append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                }
+            }
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .build()
+            val page = client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    lastError = "Membersihkan histori badge lama gagal (HTTP ${response.code})."
+                    return
+                }
+                JsonParser.parseString(body).asJsonObject
+            }
+            val names = page.getAsJsonArray("documents")?.mapNotNull { raw ->
+                val doc = raw.asJsonObject
+                val action = doc.getAsJsonObject("fields").scalar("action")
+                doc.get("name")?.asString
+                    ?.takeIf { action.startsWith("owner_badge_") }
+            }.orEmpty()
+            if (names.isNotEmpty()) {
+                val writes = com.google.gson.JsonArray()
+                names.forEach { name ->
+                    writes.add(JsonObject().apply { addProperty("delete", name) })
+                }
+                val payload = JsonObject().apply { add("writes", writes) }
+                val delete = Request.Builder()
+                    .url("https://firestore.googleapis.com/v1/projects/${AdminConfig.PROJECT_ID}/databases/(default)/documents:batchWrite")
+                    .header("Authorization", "Bearer $token")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                client.newCall(delete).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        lastError = "Menghapus histori badge lama gagal (HTTP ${response.code})."
+                        return
+                    }
+                }
+            }
+            pageToken = page.get("nextPageToken")
+                ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+        } while (pageToken.isNotBlank())
     }
 
 }
