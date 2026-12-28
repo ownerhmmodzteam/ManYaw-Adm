@@ -619,7 +619,7 @@ private fun AdminApp() {
                                     Text("Bersihkan Cache Semua Client")
                                 }
                                 Text(
-                                    "Mengirim sinyal cacheClearVersion=all agar aplikasi client menghapus cache lokal ketika kembali online. Client perlu mendukung sinyal ini.",
+                                    "Membersihkan data cache di Firestore dan mengirim cacheClearVersion=all ke semua client. Client perlu versi yang mendukung sinyal ini.",
                                     color = TextFaint, fontSize = 11.sp,
                                 )
                             }
@@ -738,7 +738,7 @@ private fun AdminApp() {
             title = { Text("Bersihkan cache semua client?") },
             text = {
                 Text(
-                    "Dashboard akan menaikkan versi perintah pembersihan cache pada config/app. Client yang sudah mendukung mekanisme ini akan menghapus cache lokal saat kembali online. Riwayat server Chat Public tidak dihapus oleh tombol ini.",
+                    "Tindakan ini menghapus riwayat Chat Public, library riwayat/favorit cloud, dan history device. Semua client yang mendukung cacheClearVersion juga akan menghapus cache lokal seperti username tersimpan, Room, favorit, watch history, serta cache gambar ketika kembali online. Username akun di server tetap dipertahankan.",
                     color = TextSoft,
                 )
             },
@@ -747,12 +747,8 @@ private fun AdminApp() {
                     onClick = {
                         showCacheClearDialog = false
                         scope.launch {
-                            status = "Mengirim perintah pembersihan cache..."
-                            status = if (FirebaseAdmin.requestClientCacheClear()) {
-                                "Perintah pembersihan cache berhasil dikirim. Client harus mendukung cacheClearVersion."
-                            } else {
-                                FirebaseAdmin.lastError.ifBlank { "Gagal mengirim perintah cache." }
-                            }
+                            status = "Menghapus cache server dan mengirim perintah ke client..."
+                            status = FirebaseAdmin.clearAllClientCaches()
                         }
                     },
                 ) { Text("Kirim Perintah") }
