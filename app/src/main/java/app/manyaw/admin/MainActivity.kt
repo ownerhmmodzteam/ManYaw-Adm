@@ -711,10 +711,11 @@ private fun AdminApp() {
                         scope.launch {
                             status = "Menghapus seluruh data pengguna..."
                             val result = FirebaseAdmin.deleteAllUserData()
+                            devices = FirebaseAdmin.listDevices()
+                            profiles = FirebaseAdmin.listPublicProfiles()
                             bulkBusy = false
                             deleteAllPhrase = ""
                             status = result.message
-                            load()
                         }
                     },
                 ) { Text("Hapus Permanen", color = Red) }
