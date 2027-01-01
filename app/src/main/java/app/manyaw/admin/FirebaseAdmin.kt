@@ -1053,6 +1053,445 @@ object FirebaseAdmin {
         }
     }
 
+
+    data class NoEmailPreview(
+        val candidateDeviceIds: List<String> = emptyList(),
+        val candidateUids: List<String> = emptyList(),
+        val orphanAccountUids: List<String> = emptyList(),
+        val accountDocuments: Int = 0,
+        val excludedNoEmail: Int = 0,
+        val examples: List<String> = emptyList(),
+        val error: String = "",
+    )
+
+    data class NoEmailDeleteResult(
+        val authDeleted: Int,
+        val firestoreDeleted: Int,
+        val failed: Int,
+        val message: String,
+    )
+
+    private data class RawDocument(
+        val name: String,
+        val id: String,
+        val fields: JsonObject?,
+    )
+
+    /**
+     * Kandidat palsu tanpa email. Email kosong saja tidak cukup:
+     * harus ada pola nama palsu atau aktivitas yang seluruhnya kosong,
+     * dan tidak boleh ada riwayat nyata. Ini melindungi pengguna lama
+     * yang field emailnya belum terisi tetapi aktivitasnya nyata.
+     */
+    internal fun isNoEmailFakeCandidate(
+        username: String,
+        deviceEmail: String,
+        accountEmail: String,
+        authEmail: String,
+        lastSeen: Long,
+        appVersion: String,
+        fcmToken: String,
+        historyCount: Int,
+        watchHistoryCount: Int,
+        owner: Boolean,
+    ): Boolean {
+        if (owner) return false
+        if (deviceEmail.isNotBlank() || accountEmail.isNotBlank() ||
+            authEmail.isNotBlank()
+        ) return false
+        if (historyCount > 0 || watchHistoryCount > 0) return false
+        val name = username.trim().lowercase()
+        val fakeName = name.isBlank() ||
+            name == "manyaw-user" ||
+            Regex("^anonim[_ -]?[0-9]+.*$").matches(name) ||
+            Regex("^who am i[0-9]+.*$").matches(name)
+        val emptyActivity = lastSeen <= 0L &&
+            appVersion.isBlank() && fcmToken.isBlank()
+        return emptyActivity || (fakeName && lastSeen <= 0L &&
+            appVersion.isBlank())
+    }
+
+    private fun listRawCollection(
+        token: String,
+        collection: String,
+    ): List<RawDocument> {
+        val result = mutableListOf<RawDocument>()
+        var pageToken = ""
+        do {
+            val url = buildString {
+                append("https://firestore.googleapis.com/v1/projects/")
+                append(AdminConfig.PROJECT_ID)
+                append("/databases/(default)/documents/")
+                append(collection)
+                append("?pageSize=300")
+                if (pageToken.isNotBlank()) {
+                    append("&pageToken=")
+                    append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                }
+            }
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .build()
+            val page = client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                when {
+                    response.code == 404 -> null
+                    !response.isSuccessful -> throw IllegalStateException(
+                        "Muat koleksi $collection gagal (HTTP ${response.code})."
+                    )
+                    else -> JsonParser.parseString(body).asJsonObject
+                }
+            } ?: break
+            page.getAsJsonArray("documents")?.forEach { raw ->
+                val doc = raw.asJsonObject
+                val name = doc.get("name")?.asString.orEmpty()
+                if (name.isNotBlank()) {
+                    result += RawDocument(
+                        name = name,
+                        id = name.substringAfterLast("/"),
+                        fields = doc.getAsJsonObject("fields"),
+                    )
+                }
+            }
+            pageToken = page.get("nextPageToken")
+                ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+        } while (pageToken.isNotBlank())
+        return result
+    }
+
+    private fun listAuthUsers(token: String): Map<String, JsonObject> {
+        val result = LinkedHashMap<String, JsonObject>()
+        var pageToken = ""
+        do {
+            val url = buildString {
+                append("https://identitytoolkit.googleapis.com/v1/projects/")
+                append(AdminConfig.PROJECT_ID)
+                append("/accounts:batchGet?maxResults=1000")
+                if (pageToken.isNotBlank()) {
+                    append("&nextPageToken=")
+                    append(java.net.URLEncoder.encode(pageToken, "UTF-8"))
+                }
+            }
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .build()
+            val page = client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(
+                        "Daftar Firebase Auth gagal (HTTP ${response.code})."
+                    )
+                }
+                JsonParser.parseString(body).asJsonObject
+            }
+            page.getAsJsonArray("users")?.forEach { raw ->
+                val user = raw.asJsonObject
+                val uid = user.get("localId")?.asString.orEmpty()
+                if (uid.isNotBlank()) result[uid] = user
+            }
+            pageToken = page.get("nextPageToken")
+                ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+        } while (pageToken.isNotBlank())
+        return result
+    }
+
+    private fun scanNoEmailLoginData(token: String): NoEmailPreview {
+        val devices = listRawCollection(token, "devices")
+        val accounts = listRawCollection(token, "accounts")
+            .associateBy { it.id }
+        val profiles = listRawCollection(token, "public_profiles")
+        val ownerUids = profiles.filter { profile ->
+            profile.fields.bool("ownerBadge") ||
+                profile.fields.scalar("activeBadge") in
+                setOf("owner", "owner_badge")
+        }.map { it.id }.toSet()
+        val authUsers = listAuthUsers(token)
+
+        val candidates = mutableListOf<RawDocument>()
+        var excludedNoEmail = 0
+        devices.forEach { device ->
+            val fields = device.fields
+            val uid = fields.firstScalar("accountUid", "uid")
+            val account = accounts[uid]
+            val deviceEmail = fields.firstScalar("accountEmail", "email")
+            val accountEmail = account?.fields?.scalar("email").orEmpty()
+            val authEmail = authUsers[uid]?.get("email")
+                ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            val noEmail = deviceEmail.isBlank() &&
+                accountEmail.isBlank() && authEmail.isBlank()
+            if (!noEmail) return@forEach
+            val candidate = isNoEmailFakeCandidate(
+                username = fields.scalar("username"),
+                deviceEmail = deviceEmail,
+                accountEmail = accountEmail,
+                authEmail = authEmail,
+                lastSeen = fields.epochMillis(
+                    "lastSeen", "lastActive", "lastOnline", "updatedAt",
+                ),
+                appVersion = fields.firstScalar("appVersion", "version"),
+                fcmToken = fields.scalar("fcmToken"),
+                historyCount = fields.historyList(
+                    "history", "readingHistory",
+                ).size,
+                watchHistoryCount = fields.historyList(
+                    "watchHistory", "watchingHistory",
+                ).size,
+                owner = uid in ownerUids,
+            )
+            if (candidate) candidates += device else excludedNoEmail++
+        }
+        val candidateUids = candidates.map {
+            it.fields.firstScalar("accountUid", "uid")
+        }.filter { it.isNotBlank() }.distinct()
+        val candidateDeviceIdSet = candidates.map { it.id }.toSet()
+        val deviceById = devices.associateBy { it.id }
+        fun libraryHasData(fields: JsonObject?): Boolean {
+            val library = fields?.getAsJsonObject("library")
+                ?.getAsJsonObject("mapValue")
+                ?.getAsJsonObject("fields") ?: return false
+            return library.entrySet().any { (_, value) ->
+                val obj = value.takeIf { it.isJsonObject }?.asJsonObject
+                val array = obj?.getAsJsonObject("arrayValue")
+                    ?.getAsJsonArray("values")
+                when {
+                    array != null -> array.size() > 0
+                    obj?.get("stringValue") != null ->
+                        obj.get("stringValue").asString.isNotBlank()
+                    obj?.get("integerValue") != null ->
+                        obj.get("integerValue").asString.toLongOrNull()
+                            ?.let { it > 0 } == true
+                    obj?.get("doubleValue") != null ->
+                        obj.get("doubleValue").asDouble > 0.0
+                    obj?.get("mapValue") != null ->
+                        obj.getAsJsonObject("mapValue")
+                            .getAsJsonObject("fields")?.size()?.let {
+                                it > 0
+                            } == true
+                    else -> false
+                }
+            }
+        }
+        val orphanAccounts = accounts.values.filter { account ->
+            val uid = account.id
+            if (uid in candidateUids || uid in ownerUids) {
+                return@filter false
+            }
+            val fields = account.fields
+            val email = fields.scalar("email")
+            val auth = authUsers[uid]
+            val authEmail = auth?.get("email")
+                ?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+            val authVerified = auth?.get("emailVerified")
+                ?.takeIf { !it.isJsonNull }?.asBoolean == true ||
+                auth?.getAsJsonObject("customClaims")
+                    ?.get("manyawVerified")
+                    ?.takeIf { !it.isJsonNull }?.asBoolean == true
+            val username = fields.scalar("username").trim().lowercase()
+            val fakeName = username.isBlank() ||
+                username == "manyaw-user" ||
+                Regex("^anonim[_ -]?[0-9]+.*$").matches(username) ||
+                Regex("^who am i[0-9]+.*$").matches(username)
+            val deviceId = fields.scalar("deviceId")
+            val linkedDevice = deviceById[deviceId]
+            val deviceSafe = deviceId.isBlank() ||
+                linkedDevice == null ||
+                deviceId in candidateDeviceIdSet
+            email.isBlank() && authEmail.isBlank() && !authVerified &&
+                fakeName && deviceSafe && !libraryHasData(fields)
+        }
+        val orphanAccountUids = orphanAccounts.map { it.id }.distinct()
+        val allCandidateUids =
+            (candidateUids + orphanAccountUids).distinct()
+        return NoEmailPreview(
+            candidateDeviceIds = candidates.map { it.id }.distinct(),
+            candidateUids = allCandidateUids,
+            orphanAccountUids = orphanAccountUids,
+            accountDocuments = allCandidateUids.count { it in accounts },
+            excludedNoEmail = excludedNoEmail,
+            examples = (
+                candidates.take(5).map { device ->
+                    val username = device.fields.scalar("username")
+                        .ifBlank { "(tanpa username)" }
+                    "$username · device ${device.id}"
+                } + orphanAccounts.take(3).map { account ->
+                    val username = account.fields.scalar("username")
+                        .ifBlank { "(tanpa username)" }
+                    "$username · accounts ${account.id}"
+                }
+            ),
+        )
+    }
+
+    /** Scan saja; tidak menghapus apa pun. */
+    suspend fun previewNoEmailLoginData(): NoEmailPreview =
+        withContext(Dispatchers.IO) {
+            lastError = ""
+            val token = accessToken() ?: return@withContext NoEmailPreview(
+                error = lastError.ifBlank { "Kredensial Admin belum benar." },
+            )
+            runCatching { scanNoEmailLoginData(token) }
+                .getOrElse { error ->
+                    lastError = error.message ?: "Scan data tanpa email gagal."
+                    NoEmailPreview(error = lastError)
+                }
+        }
+
+    /**
+     * Hapus kandidat tanpa email setelah scan ulang. Hanya device yang
+     * masih memenuhi kriteria dan termasuk pratinjau yang disentuh.
+     */
+    suspend fun deleteNoEmailLoginData(
+        expectedDeviceIds: List<String>,
+        expectedAccountUids: List<String> = emptyList(),
+    ): NoEmailDeleteResult = withContext(Dispatchers.IO) {
+        lastError = ""
+        val token = accessToken() ?: return@withContext NoEmailDeleteResult(
+            0, 0, 1, lastError.ifBlank { "Kredensial Admin belum benar." },
+        )
+        var authDeleted = 0
+        var firestoreDeleted = 0
+        var failed = 0
+        try {
+            val preview = scanNoEmailLoginData(token)
+            val expected = expectedDeviceIds.toSet()
+            val deviceIds = preview.candidateDeviceIds
+                .filter { expected.isEmpty() || it in expected }
+                .toSet()
+            val devices = listRawCollection(token, "devices")
+                .filter { it.id in deviceIds }
+            val expectedUids = expectedAccountUids.toSet()
+            val uids = (
+                devices.map {
+                    it.fields.firstScalar("accountUid", "uid")
+                } + preview.candidateUids.filter {
+                    expectedUids.isEmpty() || it in expectedUids
+                }
+            ).filter { it.isNotBlank() }.toSet()
+            val authUsers = listAuthUsers(token)
+            val authIds = uids.filter { it in authUsers }
+
+            authIds.chunked(1000).forEach { batch ->
+                val payload = JsonObject().apply {
+                    val ids = com.google.gson.JsonArray()
+                    batch.forEach { ids.add(it) }
+                    add("localIds", ids)
+                    addProperty("force", true)
+                }
+                val request = Request.Builder()
+                    .url(
+                        "https://identitytoolkit.googleapis.com/v1/projects/" +
+                            "${AdminConfig.PROJECT_ID}/accounts:batchDelete"
+                    )
+                    .header("Authorization", "Bearer $token")
+                    .post(
+                        payload.toString()
+                            .toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        val errors = runCatching {
+                            JsonParser.parseString(body).asJsonObject
+                                .getAsJsonArray("errors")?.size() ?: 0
+                        }.getOrDefault(0)
+                        authDeleted += (batch.size - errors).coerceAtLeast(0)
+                        failed += errors
+                    } else {
+                        failed += batch.size
+                        lastError =
+                            "Hapus Firebase Auth gagal (HTTP ${response.code})."
+                    }
+                }
+            }
+
+            val names = LinkedHashSet<String>()
+            devices.forEach { names += it.name }
+            listOf("accounts", "public_profiles").forEach { collection ->
+                listRawCollection(token, collection)
+                    .filter { it.id in uids }
+                    .forEach { names += it.name }
+            }
+            listRawCollection(token, "email_registry")
+                .filter { doc ->
+                    doc.fields.firstScalar("uid", "accountUid") in uids
+                }
+                .forEach { names += it.name }
+            listRawCollection(token, "public_chat_messages")
+                .filter { doc ->
+                    val fields = doc.fields
+                    fields.firstScalar("uid", "senderId", "accountUid") in uids ||
+                        fields.scalar("deviceId") in deviceIds
+                }
+                .forEach { names += it.name }
+
+            names.chunked(400).forEach { chunk ->
+                val writes = com.google.gson.JsonArray()
+                chunk.forEach { name ->
+                    writes.add(JsonObject().apply {
+                        addProperty("delete", name)
+                    })
+                }
+                val payload = JsonObject().apply { add("writes", writes) }
+                val request = Request.Builder()
+                    .url(
+                        "https://firestore.googleapis.com/v1/projects/" +
+                            "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                            "/documents:batchWrite"
+                    )
+                    .header("Authorization", "Bearer $token")
+                    .post(
+                        payload.toString()
+                            .toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        val statuses = runCatching {
+                            JsonParser.parseString(body).asJsonObject
+                                .getAsJsonArray("status")
+                        }.getOrNull()
+                        if (statuses == null) {
+                            firestoreDeleted += chunk.size
+                        } else {
+                            val successes = statuses.count { status ->
+                                status.asJsonObject.get("code")?.asInt == 0
+                            }
+                            firestoreDeleted += successes
+                            failed += (chunk.size - successes)
+                                .coerceAtLeast(0)
+                        }
+                    } else {
+                        failed += chunk.size
+                        lastError =
+                            "Hapus dokumen Firestore gagal (HTTP ${response.code})."
+                    }
+                }
+            }
+            NoEmailDeleteResult(
+                authDeleted,
+                firestoreDeleted,
+                failed,
+                "Selesai: $authDeleted akun Auth dan $firestoreDeleted " +
+                    "dokumen Firestore tanpa email dihapus. " +
+                    "$failed kegagalan. Data tanpa email yang belum pasti " +
+                    "dan akun Owner dipertahankan.",
+            )
+        } catch (error: Throwable) {
+            lastError = error.message ?: "Hapus data tanpa email gagal."
+            NoEmailDeleteResult(
+                authDeleted,
+                firestoreDeleted,
+                failed + 1,
+                "Proses berhenti sebagian: $lastError. " +
+                    "Data yang sudah terhapus tidak otomatis dipulihkan.",
+            )
+        }
+    }
+
     data class BulkDeleteResult(
         val authDeleted: Int,
         val firestoreDeleted: Int,

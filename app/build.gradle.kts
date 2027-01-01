@@ -11,8 +11,8 @@ android {
         applicationId = "app.manyaw.admin"
         minSdk = 23
         targetSdk = 35
-        versionCode = 5
-        versionName = "4.1"
+        versionCode = 6
+        versionName = "4.2"
     }
     buildTypes {
         release { isMinifyEnabled = false }

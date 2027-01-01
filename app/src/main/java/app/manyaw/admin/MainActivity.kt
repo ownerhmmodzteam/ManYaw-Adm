@@ -187,6 +187,10 @@ private fun AdminApp() {
     var showDeleteAllDialog by remember { mutableStateOf(false) }
     var showCacheClearDialog by remember { mutableStateOf(false) }
     var deleteAllPhrase by remember { mutableStateOf("") }
+    var noEmailPreview by remember {
+        mutableStateOf<FirebaseAdmin.NoEmailPreview?>(null)
+    }
+    var noEmailPhrase by remember { mutableStateOf("") }
     var bulkBusy by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<JsonObject?>(null) }
     var search by remember { mutableStateOf("") }
@@ -612,6 +616,34 @@ private fun AdminApp() {
                                     color = TextFaint, fontSize = 11.sp,
                                 )
                                 OutlinedButton(
+                                    onClick = {
+                                        bulkBusy = true
+                                        scope.launch {
+                                            status = "Memindai data login tanpa email..."
+                                            val preview =
+                                                FirebaseAdmin.previewNoEmailLoginData()
+                                            bulkBusy = false
+                                            if (preview.error.isNotBlank()) {
+                                                status = preview.error
+                                            } else {
+                                                noEmailPreview = preview
+                                                noEmailPhrase = ""
+                                                status = "Scan selesai: " +
+                                                    "${preview.candidateDeviceIds.size} kandidat " +
+                                                    "data tanpa email."
+                                            }
+                                        }
+                                    },
+                                    enabled = !bulkBusy,
+                                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                                ) {
+                                    Text("Hapus Data Tanpa Email")
+                                }
+                                Text(
+                                    "Scan dulu tanpa menghapus. Hanya data tanpa email yang berpola palsu/kosong yang menjadi kandidat; data beraktivitas nyata dan akun Owner dikecualikan.",
+                                    color = TextFaint, fontSize = 11.sp,
+                                )
+                                OutlinedButton(
                                     onClick = { showCacheClearDialog = true },
                                     enabled = !bulkBusy,
                                     modifier = Modifier.fillMaxWidth().height(46.dp),
@@ -726,6 +758,85 @@ private fun AdminApp() {
                     onClick = {
                         showDeleteAllDialog = false
                         deleteAllPhrase = ""
+                    },
+                ) { Text("Batal") }
+            },
+        )
+    }
+
+    noEmailPreview?.let { preview ->
+        AlertDialog(
+            onDismissRequest = {
+                if (!bulkBusy) {
+                    noEmailPreview = null
+                    noEmailPhrase = ""
+                }
+            },
+            title = { Text("Hapus data login tanpa email?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Kandidat: ${preview.candidateDeviceIds.size} device, " +
+                            "${preview.candidateUids.size} UID, " +
+                            "${preview.accountDocuments} dokumen accounts " +
+                            "(${preview.orphanAccountUids.size} accounts yatim). " +
+                            "${preview.excludedNoEmail} data tanpa email " +
+                            "dikecualikan karena belum pasti atau Owner.",
+                        color = TextSoft,
+                    )
+                    if (preview.examples.isNotEmpty()) {
+                        Text(
+                            "Contoh kandidat:\n" +
+                                preview.examples.joinToString("\n"),
+                            color = TextFaint,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Text(
+                        "Penghapusan mencakup Firebase Auth, accounts, devices, email_registry, public_profiles, dan pesan chat terkait kandidat. Tindakan ini tidak dapat dibatalkan.",
+                        color = TextSoft,
+                    )
+                    AdminField(
+                        value = noEmailPhrase,
+                        onValueChange = { noEmailPhrase = it },
+                        label = "Ketik HAPUS TANPA EMAIL untuk konfirmasi",
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !bulkBusy &&
+                        (preview.candidateDeviceIds.isNotEmpty() ||
+                            preview.candidateUids.isNotEmpty()) &&
+                        noEmailPhrase.trim() == "HAPUS TANPA EMAIL",
+                    onClick = {
+                        val expected = preview.candidateDeviceIds
+                        val expectedUids = preview.candidateUids
+                        bulkBusy = true
+                        noEmailPreview = null
+                        scope.launch {
+                            status = "Menghapus data login tanpa email..."
+                            val result =
+                                FirebaseAdmin.deleteNoEmailLoginData(
+                                    expected,
+                                    expectedUids,
+                                )
+                            devices = FirebaseAdmin.listDevices()
+                            profiles = FirebaseAdmin.listPublicProfiles()
+                            bulkBusy = false
+                            noEmailPhrase = ""
+                            status = result.message
+                        }
+                    },
+                ) { Text("Hapus Permanen", color = Red) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !bulkBusy,
+                    onClick = {
+                        noEmailPreview = null
+                        noEmailPhrase = ""
                     },
                 ) { Text("Batal") }
             },
