@@ -1157,8 +1157,7 @@ object FirebaseAdmin {
     suspend fun previewResetAllBindings(): ResetBindingsPreview =
         withContext(Dispatchers.IO) {
             lastError = ""
-            val token = accessToken() ?: return@withContext
-                ResetBindingsPreview(
+            val token = accessToken() ?: return@withContext ResetBindingsPreview(
                     error = lastError.ifBlank {
                         "Kredensial Admin belum benar."
                     },
@@ -1192,8 +1191,7 @@ object FirebaseAdmin {
     suspend fun resetAllBindings(): ResetBindingsResult =
         withContext(Dispatchers.IO) {
             lastError = ""
-            val token = accessToken() ?: return@withContext
-                ResetBindingsResult(
+            val token = accessToken() ?: return@withContext ResetBindingsResult(
                     0, 0, 0, 1,
                     lastError.ifBlank { "Kredensial Admin belum benar." },
                 )
