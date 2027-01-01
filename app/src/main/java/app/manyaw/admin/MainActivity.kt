@@ -188,12 +188,12 @@ private fun AdminApp() {
     var showCacheClearDialog by remember { mutableStateOf(false) }
     var deleteAllPhrase by remember { mutableStateOf("") }
     var noEmailPreview by remember {
+        mutableStateOf<FirebaseAdmin.NoEmailPreview?>(null)
+    }
     var resetBindingsPreview by remember {
         mutableStateOf<FirebaseAdmin.ResetBindingsPreview?>(null)
     }
     var resetBindingsPhrase by remember { mutableStateOf("") }
-        mutableStateOf<FirebaseAdmin.NoEmailPreview?>(null)
-    }
     var noEmailPhrase by remember { mutableStateOf("") }
     var bulkBusy by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<JsonObject?>(null) }
