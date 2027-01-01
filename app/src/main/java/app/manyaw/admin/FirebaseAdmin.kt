@@ -595,6 +595,88 @@ object FirebaseAdmin {
         )
     }
 
+
+    /**
+     * Lepas ikatan satu device tanpa menghapus akun/Auth/library.
+     * accounts.deviceId dikosongkan agar akun boleh mengikat satu
+     * device berikutnya; rules 1 email = 1 device kemudian
+     * mencegah perpindahan device tanpa reset Admin lagi.
+     */
+    suspend fun unbindDevice(
+        deviceId: String,
+        uid: String,
+    ): String = withContext(Dispatchers.IO) {
+        lastError = ""
+        val token = accessToken() ?: return@withContext lastError.ifBlank {
+            "Kredensial Admin belum benar."
+        }
+        if (deviceId.isBlank()) {
+            return@withContext "Device ID kosong."
+        }
+        runCatching {
+            if (uid.isNotBlank()) {
+                val payload = JsonObject().apply {
+                    add("fields", JsonObject().apply {
+                        add("deviceId", JsonObject().apply {
+                            addProperty("stringValue", "")
+                        })
+                        add("updatedAt", JsonObject().apply {
+                            addProperty(
+                                "integerValue",
+                                System.currentTimeMillis().toString(),
+                            )
+                        })
+                    })
+                }
+                val patch = Request.Builder()
+                    .url(
+                        "https://firestore.googleapis.com/v1/projects/" +
+                            "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                            "/documents/accounts/" +
+                            java.net.URLEncoder.encode(uid, "UTF-8") +
+                            "?updateMask.fieldPaths=deviceId" +
+                            "&updateMask.fieldPaths=updatedAt"
+                    )
+                    .header("Authorization", "Bearer $token")
+                    .patch(
+                        payload.toString()
+                            .toRequestBody("application/json".toMediaType())
+                    )
+                    .build()
+                client.newCall(patch).execute().use { response ->
+                    if (!response.isSuccessful && response.code != 404) {
+                        throw IllegalStateException(
+                            "Kosongkan accounts.deviceId gagal " +
+                                "(HTTP ${response.code})."
+                        )
+                    }
+                }
+            }
+            val delete = Request.Builder()
+                .url(
+                    "https://firestore.googleapis.com/v1/projects/" +
+                        "${AdminConfig.PROJECT_ID}/databases/(default)" +
+                        "/documents/devices/" +
+                        java.net.URLEncoder.encode(deviceId, "UTF-8")
+                )
+                .header("Authorization", "Bearer $token")
+                .delete()
+                .build()
+            client.newCall(delete).execute().use { response ->
+                if (!response.isSuccessful && response.code != 404) {
+                    throw IllegalStateException(
+                        "Hapus dokumen device gagal (HTTP ${response.code})."
+                    )
+                }
+            }
+            "Ikatan device dilepas. Akun, email, username, dan library " +
+                "tetap ada; login berikutnya mengikat satu device baru."
+        }.getOrElse { error ->
+            lastError = error.message ?: "Lepas ikatan device gagal."
+            lastError
+        }
+    }
+
     /** Ban/unban device di Firestore melalui Service Account Admin. */
     suspend fun setBanned(deviceId: String, banned: Boolean): Boolean =
         withContext(Dispatchers.IO) {

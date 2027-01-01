@@ -1186,6 +1186,7 @@ private fun DeviceDetailDialog(
     val watching = device.str("watchHistoryText")
         .lines().filter { it.isNotBlank() }
     var confirmDelete by remember(deviceId) { mutableStateOf(false) }
+    var confirmUnbind by remember(deviceId) { mutableStateOf(false) }
     var deleting by remember(deviceId) { mutableStateOf(false) }
 
     Dialog(onDismissRequest = onDismiss) {
@@ -1486,6 +1487,22 @@ private fun DeviceDetailDialog(
                     ) { Text(if (banned) "Unban Device" else "Ban Device") }
 
                     OutlinedButton(
+                        onClick = { confirmUnbind = true },
+                        enabled = !deleting,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("Lepas Ikatan Device")
+                    }
+                    Text(
+                        "Menghapus dokumen device dan mengosongkan " +
+                            "accounts.deviceId. Akun, email, username, " +
+                            "dan library tetap ada; login berikutnya " +
+                            "mengikat satu device baru.",
+                        color = TextFaint, fontSize = 12.sp,
+                    )
+
+                    OutlinedButton(
                         onClick = { confirmDelete = true },
                         enabled = !deleting,
                         modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -1512,6 +1529,48 @@ private fun DeviceDetailDialog(
                 }
             }
         }
+    }
+
+    if (confirmUnbind) {
+        AlertDialog(
+            onDismissRequest = { if (!deleting) confirmUnbind = false },
+            title = { Text("Lepas ikatan device?") },
+            text = {
+                Text(
+                    "Device ID: $deviceId\n" +
+                        "Email: ${email.ifBlank { "—" }}\n\n" +
+                        "Akun dan library tidak dihapus. Setelah ini, " +
+                        "login berikutnya akan mengikat device yang " +
+                        "dipakai saat itu sebagai satu-satunya device."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !deleting,
+                    onClick = {
+                        deleting = true
+                        scope.launch {
+                            val message = FirebaseAdmin.unbindDevice(
+                                deviceId,
+                                device.str("accountUid"),
+                            )
+                            deleting = false
+                            confirmUnbind = false
+                            onStatus(message)
+                            if (message.startsWith("Ikatan device dilepas")) {
+                                onChanged()
+                            }
+                        }
+                    },
+                ) { Text("Lepas Ikatan") }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !deleting,
+                    onClick = { confirmUnbind = false },
+                ) { Text("Batal") }
+            },
+        )
     }
 
     if (confirmDelete) {
