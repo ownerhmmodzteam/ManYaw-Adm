@@ -1136,6 +1136,187 @@ object FirebaseAdmin {
     }
 
 
+
+    data class ResetBindingsPreview(
+        val accounts: Int = 0,
+        val boundAccounts: Int = 0,
+        val devices: Int = 0,
+        val bannedDevices: Int = 0,
+        val emailRegistry: Int = 0,
+        val error: String = "",
+    )
+
+    data class ResetBindingsResult(
+        val accountsReset: Int,
+        val devicesDeleted: Int,
+        val registryDeleted: Int,
+        val failed: Int,
+        val message: String,
+    )
+
+    suspend fun previewResetAllBindings(): ResetBindingsPreview =
+        withContext(Dispatchers.IO) {
+            lastError = ""
+            val token = accessToken() ?: return@withContext
+                ResetBindingsPreview(
+                    error = lastError.ifBlank {
+                        "Kredensial Admin belum benar."
+                    },
+                )
+            runCatching {
+                val accounts = listRawCollection(token, "accounts")
+                val devices = listRawCollection(token, "devices")
+                val registry = listRawCollection(token, "email_registry")
+                ResetBindingsPreview(
+                    accounts = accounts.size,
+                    boundAccounts = accounts.count {
+                        it.fields.scalar("deviceId").isNotBlank()
+                    },
+                    devices = devices.size,
+                    bannedDevices = devices.count {
+                        it.fields.bool("banned")
+                    },
+                    emailRegistry = registry.size,
+                )
+            }.getOrElse { error ->
+                lastError = error.message ?: "Scan ikatan gagal."
+                ResetBindingsPreview(error = lastError)
+            }
+        }
+
+    /**
+     * Reset semua ikatan akun-device dan email_registry.
+     * Firebase Auth, accounts.email, username, dan library tetap.
+     * Semua dokumen devices dihapus, termasuk status ban device.
+     */
+    suspend fun resetAllBindings(): ResetBindingsResult =
+        withContext(Dispatchers.IO) {
+            lastError = ""
+            val token = accessToken() ?: return@withContext
+                ResetBindingsResult(
+                    0, 0, 0, 1,
+                    lastError.ifBlank { "Kredensial Admin belum benar." },
+                )
+            var accountsReset = 0
+            var devicesDeleted = 0
+            var registryDeleted = 0
+            var failed = 0
+            try {
+                val accounts = listRawCollection(token, "accounts")
+                val devices = listRawCollection(token, "devices")
+                val registry = listRawCollection(token, "email_registry")
+                val now = System.currentTimeMillis().toString()
+
+                fun batchWrite(writes: com.google.gson.JsonArray): Int {
+                    if (writes.size() == 0) return 0
+                    val payload = JsonObject().apply {
+                        add("writes", writes)
+                    }
+                    val request = Request.Builder()
+                        .url(
+                            "https://firestore.googleapis.com/v1/projects/" +
+                                "${AdminConfig.PROJECT_ID}/databases/" +
+                                "(default)/documents:batchWrite"
+                        )
+                        .header("Authorization", "Bearer $token")
+                        .post(
+                            payload.toString().toRequestBody(
+                                "application/json".toMediaType()
+                            )
+                        )
+                        .build()
+                    return client.newCall(request).execute().use { response ->
+                        val body = response.body?.string().orEmpty()
+                        if (!response.isSuccessful) {
+                            lastError =
+                                "Batch Firestore gagal (HTTP ${response.code})."
+                            0
+                        } else {
+                            val statuses = runCatching {
+                                JsonParser.parseString(body).asJsonObject
+                                    .getAsJsonArray("status")
+                            }.getOrNull()
+                            if (statuses == null) writes.size()
+                            else statuses.count {
+                                it.asJsonObject.get("code")?.asInt == 0
+                            }
+                        }
+                    }
+                }
+
+                accounts.chunked(400).forEach { chunk ->
+                    val writes = com.google.gson.JsonArray()
+                    chunk.forEach { account ->
+                        writes.add(JsonObject().apply {
+                            add("update", JsonObject().apply {
+                                addProperty("name", account.name)
+                                add("fields", JsonObject().apply {
+                                    add("deviceId", JsonObject().apply {
+                                        addProperty("stringValue", "")
+                                    })
+                                    add("updatedAt", JsonObject().apply {
+                                        addProperty("integerValue", now)
+                                    })
+                                })
+                            })
+                            add("updateMask", JsonObject().apply {
+                                add(
+                                    "fieldPaths",
+                                    com.google.gson.JsonArray().apply {
+                                        add("deviceId")
+                                        add("updatedAt")
+                                    },
+                                )
+                            })
+                        })
+                    }
+                    val ok = batchWrite(writes)
+                    accountsReset += ok
+                    failed += chunk.size - ok
+                }
+
+                fun deleteDocs(
+                    docs: List<RawDocument>,
+                ): Int {
+                    var deleted = 0
+                    docs.chunked(400).forEach { chunk ->
+                        val writes = com.google.gson.JsonArray()
+                        chunk.forEach { doc ->
+                            writes.add(JsonObject().apply {
+                                addProperty("delete", doc.name)
+                            })
+                        }
+                        val ok = batchWrite(writes)
+                        deleted += ok
+                        failed += chunk.size - ok
+                    }
+                    return deleted
+                }
+                devicesDeleted = deleteDocs(devices)
+                registryDeleted = deleteDocs(registry)
+                ResetBindingsResult(
+                    accountsReset,
+                    devicesDeleted,
+                    registryDeleted,
+                    failed,
+                    "Reset ikatan selesai: $accountsReset accounts " +
+                        "dikosongkan deviceId-nya, $devicesDeleted " +
+                        "devices dan $registryDeleted email_registry " +
+                        "dihapus. Auth, username, dan library tetap. " +
+                        "$failed kegagalan.",
+                )
+            } catch (error: Throwable) {
+                lastError = error.message ?: "Reset semua ikatan gagal."
+                ResetBindingsResult(
+                    accountsReset,
+                    devicesDeleted,
+                    registryDeleted,
+                    failed + 1,
+                    lastError,
+                )
+            }
+        }
+
     data class NoEmailPreview(
         val candidateDeviceIds: List<String> = emptyList(),
         val candidateUids: List<String> = emptyList(),

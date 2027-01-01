@@ -188,6 +188,10 @@ private fun AdminApp() {
     var showCacheClearDialog by remember { mutableStateOf(false) }
     var deleteAllPhrase by remember { mutableStateOf("") }
     var noEmailPreview by remember {
+    var resetBindingsPreview by remember {
+        mutableStateOf<FirebaseAdmin.ResetBindingsPreview?>(null)
+    }
+    var resetBindingsPhrase by remember { mutableStateOf("") }
         mutableStateOf<FirebaseAdmin.NoEmailPreview?>(null)
     }
     var noEmailPhrase by remember { mutableStateOf("") }
@@ -644,6 +648,34 @@ private fun AdminApp() {
                                     color = TextFaint, fontSize = 11.sp,
                                 )
                                 OutlinedButton(
+                                    onClick = {
+                                        bulkBusy = true
+                                        scope.launch {
+                                            status =
+                                                "Memindai semua ikatan akun..."
+                                            val preview = FirebaseAdmin
+                                                .previewResetAllBindings()
+                                            bulkBusy = false
+                                            if (preview.error.isNotBlank()) {
+                                                status = preview.error
+                                            } else {
+                                                resetBindingsPreview = preview
+                                                resetBindingsPhrase = ""
+                                                status = "Scan ikatan selesai."
+                                            }
+                                        }
+                                    },
+                                    enabled = !bulkBusy,
+                                    modifier = Modifier.fillMaxWidth()
+                                        .height(46.dp),
+                                ) {
+                                    Text("Reset Semua Ikatan Akun")
+                                }
+                                Text(
+                                    "Mengosongkan accounts.deviceId, menghapus semua devices dan email_registry. Firebase Auth, username, dan library tetap; status ban device ikut hilang.",
+                                    color = TextFaint, fontSize = 11.sp,
+                                )
+                                OutlinedButton(
                                     onClick = { showCacheClearDialog = true },
                                     enabled = !bulkBusy,
                                     modifier = Modifier.fillMaxWidth().height(46.dp),
@@ -709,6 +741,68 @@ private fun AdminApp() {
                 }
             }
         }
+    }
+
+    resetBindingsPreview?.let { preview ->
+        AlertDialog(
+            onDismissRequest = {
+                if (!bulkBusy) {
+                    resetBindingsPreview = null
+                    resetBindingsPhrase = ""
+                }
+            },
+            title = { Text("Reset semua ikatan akun?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Accounts: ${preview.accounts} " +
+                            "(${preview.boundAccounts} terikat device)\n" +
+                            "Devices yang dihapus: ${preview.devices} " +
+                            "(${preview.bannedDevices} banned)\n" +
+                            "email_registry yang dihapus: " +
+                            "${preview.emailRegistry}\n\n" +
+                            "Firebase Auth, email, username, dan library " +
+                            "tetap. Semua user harus login lagi untuk " +
+                            "mengikat device. Status ban device hilang.",
+                        color = TextSoft,
+                    )
+                    AdminField(
+                        value = resetBindingsPhrase,
+                        onValueChange = { resetBindingsPhrase = it },
+                        label = "Ketik RESET SEMUA IKATAN",
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !bulkBusy &&
+                        resetBindingsPhrase.trim() ==
+                            "RESET SEMUA IKATAN",
+                    onClick = {
+                        bulkBusy = true
+                        scope.launch {
+                            val result =
+                                FirebaseAdmin.resetAllBindings()
+                            bulkBusy = false
+                            resetBindingsPreview = null
+                            resetBindingsPhrase = ""
+                            status = result.message
+                            load()
+                        }
+                    },
+                ) { Text("Reset Semua", color = Red) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !bulkBusy,
+                    onClick = {
+                        resetBindingsPreview = null
+                        resetBindingsPhrase = ""
+                    },
+                ) { Text("Batal") }
+            },
+        )
     }
 
     if (showDeleteAllDialog) {
